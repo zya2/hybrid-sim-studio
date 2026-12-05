@@ -2,6 +2,7 @@
 
 mod app;
 mod cpu;
+mod log;
 mod fluid;
 mod gpu;
 mod wave;

@@ -13,14 +13,14 @@ use crate::wave::{WaveParams, WaveSim};
 
 pub const PANEL_WIDTH_POINTS: f32 = 280.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Module {
     Wave,
     Fluid,
 }
 
 /// User-selected compute preference (egui panel, in-session only).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ComputeMode {
     Auto,
     Gpu,
@@ -28,7 +28,7 @@ enum ComputeMode {
 }
 
 /// Backend actually running the simulation right now.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Gpu,
     Cpu,
@@ -76,8 +76,14 @@ struct App {
     display_texture: wgpu::Texture,
 
     grid: u32,
-    wave: WaveSim,
-    fluid: FluidSim,
+    /// GPU sims are created lazily / fault-isolated (see create_gpu_sims):
+    /// a GPU sim that fails validation becomes None and its module falls
+    /// back to the CPU solver instead of killing the whole app.
+    wave: Option<WaveSim>,
+    fluid: Option<FluidSim>,
+    /// Why GPU sim creation failed, if it did. Shown in red in the panel;
+    /// CPU mode remains available whenever this is set.
+    gpu_error: Option<String>,
     obstacles: Vec<f32>,
     obstacles_dirty: bool,
 
@@ -114,11 +120,17 @@ struct App {
     last_frame: Instant,
     fps_ema: f32,
     step_ms_ema: f32,
+    first_frame_logged: bool,
 }
 
 impl App {
     async fn new(window: Arc<winit::window::Window>) -> Self {
+        crate::log::log("App::new: start");
         let size = window.inner_size();
+        crate::log::log(&format!(
+            "window created: inner size {}x{} (physical px)",
+            size.width, size.height
+        ));
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..Default::default()
@@ -126,63 +138,180 @@ impl App {
         let surface = instance
             .create_surface(window.clone())
             .expect("create surface");
-        // Prefer a real high-performance GPU. If none exists, retry with a
-        // software adapter (e.g. WARP on Windows) so the window and egui can
-        // still render while the simulation runs on the CPU solvers.
-        let adapter = match instance
+        crate::log::log("surface created");
+
+        // ---- Enumerate every adapter first (diagnostics + fallback pool).
+        // On a machine like a Surface Laptop 5 (Iris Xe only) the same GPU
+        // shows up under several backends (Dx12 / Vulkan / Gl); if device
+        // creation fails on one, the next enumerated adapter may work.
+        let enumerated = instance.enumerate_adapters(wgpu::Backends::all());
+        crate::log::log(&format!(
+            "enumerate_adapters: {} adapter(s)",
+            enumerated.len()
+        ));
+        for (i, a) in enumerated.iter().enumerate() {
+            let info = a.get_info();
+            crate::log::log(&format!(
+                "adapter[{i}]: name={:?} device_type={:?} backend={:?} driver={:?} driver_info={:?}",
+                info.name, info.device_type, info.backend, info.driver, info.driver_info
+            ));
+        }
+
+        // Candidate order: the surface-compatible HighPerformance adapter
+        // first (original behaviour), then a software (WARP) fallback
+        // adapter if no real GPU answered, then every enumerated adapter.
+        let mut candidates: Vec<wgpu::Adapter> = Vec::new();
+        let mut candidate_keys: Vec<String> = Vec::new();
+        let primary = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
             })
-            .await
-        {
-            Some(a) => a,
-            None => instance
+            .await;
+        let primary_found = primary.is_some();
+        match primary {
+            Some(a) => {
+                let info = a.get_info();
+                crate::log::log(&format!(
+                    "request_adapter(HighPerformance): name={:?} device_type={:?} backend={:?}",
+                    info.name, info.device_type, info.backend
+                ));
+                add_candidate(&mut candidates, &mut candidate_keys, a);
+            }
+            None => crate::log::log("request_adapter(HighPerformance): no adapter"),
+        }
+        if !primary_found {
+            // No real GPU: ask for a software adapter (e.g. WARP on Windows)
+            // so the window and egui can still render while the simulation
+            // runs on the CPU solvers.
+            match instance
                 .request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::None,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: true,
                 })
                 .await
-                .expect(
-                    "no GPU adapter and no software (WARP) fallback adapter available — \
-                     Hybrid Sim Studio needs at least a software rendering adapter to open its window",
-                ),
-        };
+            {
+                Some(a) => {
+                    let info = a.get_info();
+                    crate::log::log(&format!(
+                        "request_adapter(force_fallback): name={:?} device_type={:?} backend={:?}",
+                        info.name, info.device_type, info.backend
+                    ));
+                    add_candidate(&mut candidates, &mut candidate_keys, a);
+                }
+                None => crate::log::log("request_adapter(force_fallback): no adapter"),
+            }
+        }
+        for a in enumerated {
+            add_candidate(&mut candidates, &mut candidate_keys, a);
+        }
+        crate::log::log(&format!(
+            "device candidates: {} unique adapter(s)",
+            candidates.len()
+        ));
+
+        // ---- Try request_device on each candidate in turn. Only give up
+        // after ALL adapters fail (previously the first failure panicked).
+        let mut chosen: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> = None;
+        for (i, adapter) in candidates.into_iter().enumerate() {
+            let info = adapter.get_info();
+            crate::log::log(&format!(
+                "request_device attempt {i}: name={:?} device_type={:?} backend={:?}",
+                info.name, info.device_type, info.backend
+            ));
+            // Downlevel limits are the conservative set this app actually
+            // needs; Limits::default() asks for more than some integrated
+            // GPUs / software adapters grant.
+            let required_limits =
+                wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+            match adapter
+                .request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("hybrid-sim device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits,
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok((device, queue)) => {
+                    crate::log::log(&format!(
+                        "device created on adapter {i}: features={:?} limits.max_buffer_size={} limits.max_storage_buffer_binding_size={} limits.max_compute_workgroups_per_dimension={}",
+                        device.features(),
+                        device.limits().max_buffer_size,
+                        device.limits().max_storage_buffer_binding_size,
+                        device.limits().max_compute_workgroups_per_dimension,
+                    ));
+                    chosen = Some((adapter, device, queue));
+                    break;
+                }
+                Err(e) => {
+                    crate::log::log(&format!(
+                        "request_device attempt {i} FAILED: {e} — trying next adapter"
+                    ));
+                }
+            }
+        }
+        let (adapter, device, queue) = chosen.expect(
+            "no usable adapter: request_device failed on every enumerated adapter \
+             (see hybrid-sim-studio.log next to the exe for details)",
+        );
+        device.on_uncaptured_error(Box::new(|err| {
+            crate::log::log(&format!("wgpu uncaptured error: {err}"));
+        }));
+
         let adapter_info = adapter.get_info();
         let adapter_name = adapter_info.name.clone();
         let software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("hybrid-sim device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                },
-                None,
-            )
-            .await
-            .expect("request device");
+        crate::log::log(&format!(
+            "chosen adapter: name={:?} device_type={:?} backend={:?} software={}",
+            adapter_info.name, adapter_info.device_type, adapter_info.backend, software_adapter
+        ));
 
+        // ---- Surface capabilities: log before indexing anything, and
+        // guard against empty lists instead of panicking on [0].
         let caps = surface.get_capabilities(&adapter);
+        crate::log::log(&format!(
+            "surface capabilities: {} format(s) {:?}, {} alpha_mode(s) {:?}, {} present_mode(s) {:?}",
+            caps.formats.len(),
+            caps.formats,
+            caps.alpha_modes.len(),
+            caps.alpha_modes,
+            caps.present_modes.len(),
+            caps.present_modes,
+        ));
+        if caps.formats.is_empty() {
+            crate::log::log("FATAL: surface reports no formats");
+        }
         let format = caps
             .formats
             .iter()
             .copied()
             .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .expect("surface reports no formats (see hybrid-sim-studio.log)");
+        let alpha_mode = caps.alpha_modes.first().copied().unwrap_or_else(|| {
+            crate::log::log("surface reports no alpha modes; using Opaque");
+            wgpu::CompositeAlphaMode::Opaque
+        });
+        crate::log::log(&format!(
+            "surface format chosen: {format:?}, alpha_mode: {alpha_mode:?}"
+        ));
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
+        crate::log::log("surface configured");
 
         // egui setup
         let egui_ctx = egui::Context::default();
@@ -194,13 +323,52 @@ impl App {
             None,
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+        crate::log::log("egui renderer created");
 
-        // Display texture + sims
+        // Display texture + CPU sims (always available).
         let grid = 256u32;
         let display_texture = create_display_texture(&device, grid);
         let display_view = display_texture.create_view(&Default::default());
-        let wave = WaveSim::new(&device, grid, grid, &display_view);
-        let fluid = FluidSim::new(&device, grid, grid, &display_view);
+        let cpu_wave = CpuWaveSim::new(grid, grid);
+        let cpu_fluid = CpuFluidSim::new(grid, grid);
+        crate::log::log("CPU sims created");
+
+        // GPU sims are fault-isolated: if the initial backend is CPU
+        // (software adapter), skip GPU sim creation entirely — it is done
+        // lazily on the first switch to GPU/Auto. If GPU sim creation
+        // fails validation, log it, remember the error for the panel, and
+        // continue with the CPU solvers instead of crashing.
+        let mut backend = if software_adapter {
+            Backend::Cpu
+        } else {
+            Backend::Gpu
+        };
+        let mut wave: Option<WaveSim> = None;
+        let mut fluid: Option<FluidSim> = None;
+        let mut gpu_error: Option<String> = None;
+        if backend == Backend::Gpu {
+            crate::log::log("GPU sim creation start (Wave)");
+            crate::log::log("GPU sim creation start (Fluid)");
+            let (w, f, err) = create_gpu_sims(&device, grid, &display_view).await;
+            wave = w;
+            fluid = f;
+            gpu_error = err;
+            crate::log::log(&format!(
+                "GPU sim creation done: wave={} fluid={} error={:?}",
+                wave.is_some(),
+                fluid.is_some(),
+                gpu_error
+            ));
+            if wave.is_none() && fluid.is_none() && gpu_error.is_some() {
+                backend = Backend::Cpu;
+                crate::log::log("GPU sims unavailable; falling back to CPU backend");
+            }
+        } else {
+            crate::log::log("GPU sim creation skipped (initial backend is CPU)");
+        }
+        crate::log::log(&format!(
+            "backend mode decided: mode=Auto backend={backend:?}"
+        ));
 
         // Fullscreen render pipeline sampling the display texture
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -317,9 +485,9 @@ impl App {
             adapter_name,
             software_adapter,
             mode: ComputeMode::Auto,
-            backend: if software_adapter { Backend::Cpu } else { Backend::Gpu },
-            cpu_wave: CpuWaveSim::new(grid, grid),
-            cpu_fluid: CpuFluidSim::new(grid, grid),
+            backend,
+            cpu_wave,
+            cpu_fluid,
             cpu_rgba: Vec::new(),
             egui_ctx,
             egui_state,
@@ -331,6 +499,7 @@ impl App {
             grid,
             wave,
             fluid,
+            gpu_error,
             obstacles: vec![0.0; (grid * grid) as usize],
             obstacles_dirty: true,
             module: Module::Wave,
@@ -361,6 +530,7 @@ impl App {
             last_frame: Instant::now(),
             fps_ema: 0.0,
             step_ms_ema: 0.0,
+            first_frame_logged: false,
         }
     }
 
@@ -368,8 +538,30 @@ impl App {
         self.grid = grid;
         self.display_texture = create_display_texture(&self.device, grid);
         let view = self.display_texture.create_view(&Default::default());
-        self.wave = WaveSim::new(&self.device, grid, grid, &view);
-        self.fluid = FluidSim::new(&self.device, grid, grid, &view);
+        // GPU sims are only recreated when the GPU backend is active; in
+        // CPU mode they are created lazily on the first switch to GPU.
+        self.wave = None;
+        self.fluid = None;
+        if self.backend == Backend::Gpu {
+            crate::log::log(&format!("rebuild_grid {grid}: GPU sim creation start"));
+            let (w, f, err) = create_gpu_sims_blocking(&self.device, grid, &view);
+            self.wave = w;
+            self.fluid = f;
+            crate::log::log(&format!(
+                "rebuild_grid {grid}: GPU sim creation done: wave={} fluid={} error={err:?}",
+                self.wave.is_some(),
+                self.fluid.is_some()
+            ));
+            if err.is_some() {
+                self.gpu_error = err;
+                if self.wave.is_none() && self.fluid.is_none() {
+                    self.backend = Backend::Cpu;
+                    crate::log::log("rebuild_grid: GPU sims unavailable; falling back to CPU backend");
+                }
+            } else {
+                self.gpu_error = None;
+            }
+        }
         self.cpu_wave = CpuWaveSim::new(grid, grid);
         self.cpu_fluid = CpuFluidSim::new(grid, grid);
         self.cpu_rgba = Vec::new();
@@ -426,7 +618,35 @@ impl App {
     /// simulation (state is not transferred between GPU and CPU solvers).
     fn apply_mode(&mut self, mode: ComputeMode) {
         self.mode = mode;
-        let backend = self.resolve_backend(mode);
+        let mut backend = self.resolve_backend(mode);
+        // Lazy GPU sim creation: in a CPU-fallback session the GPU sims do
+        // not exist yet. Create them now; on failure stay on CPU and keep
+        // the error visible in the panel.
+        if backend == Backend::Gpu && (self.wave.is_none() || self.fluid.is_none()) {
+            crate::log::log("apply_mode: lazy GPU sim creation start");
+            let view = self.display_texture.create_view(&Default::default());
+            let (w, f, err) = create_gpu_sims_blocking(&self.device, self.grid, &view);
+            if w.is_some() {
+                self.wave = w;
+            }
+            if f.is_some() {
+                self.fluid = f;
+            }
+            crate::log::log(&format!(
+                "apply_mode: lazy GPU sim creation done: wave={} fluid={} error={err:?}",
+                self.wave.is_some(),
+                self.fluid.is_some()
+            ));
+            match err {
+                Some(e) => {
+                    self.gpu_error = Some(e);
+                    if self.wave.is_none() && self.fluid.is_none() {
+                        backend = Backend::Cpu;
+                    }
+                }
+                None => self.gpu_error = None,
+            }
+        }
         if backend != self.backend {
             self.backend = backend;
             self.cpu_wave.clear();
@@ -580,6 +800,16 @@ impl App {
                             ui.label(format!("描画アダプタ: {}", self.adapter_name));
                         }
                     }
+                    if let Some(err) = &self.gpu_error {
+                        ui.colored_label(
+                            egui::Color32::RED,
+                            format!("GPU初期化エラー: {err}"),
+                        );
+                        ui.colored_label(
+                            egui::Color32::RED,
+                            "GPUは使えませんが、CPUモードは利用できます",
+                        );
+                    }
                     ui.horizontal(|ui| {
                         let mut m = self.mode;
                         ui.selectable_value(&mut m, ComputeMode::Auto, "Auto")
@@ -722,15 +952,23 @@ impl App {
             });
 
         if self.obstacles_dirty {
-            self.wave.upload_obstacles(&self.queue, &self.obstacles);
-            self.fluid.upload_obstacles(&self.queue, &self.obstacles);
+            if let Some(w) = &self.wave {
+                w.upload_obstacles(&self.queue, &self.obstacles);
+            }
+            if let Some(f) = &self.fluid {
+                f.upload_obstacles(&self.queue, &self.obstacles);
+            }
             self.cpu_wave.set_obstacles(&self.obstacles);
             self.cpu_fluid.set_obstacles(&self.obstacles);
             self.obstacles_dirty = false;
         }
         if self.reset_requested {
-            self.wave.clear(&mut encoder);
-            self.fluid.clear(&mut encoder);
+            if let Some(w) = &self.wave {
+                w.clear(&mut encoder);
+            }
+            if let Some(f) = &self.fluid {
+                f.clear(&mut encoder);
+            }
             self.cpu_wave.clear();
             self.cpu_fluid.clear();
             self.reset_requested = false;
@@ -743,7 +981,14 @@ impl App {
         let do_step = self.playing || self.single_step;
         self.single_step = false;
         let mut schedule_probe = false;
-        if do_step && self.backend == Backend::Cpu {
+        // Per-module effective GPU use: even in GPU backend, a module whose
+        // GPU sim failed to create falls back to the CPU step for that module.
+        let use_gpu = self.backend == Backend::Gpu
+            && match self.module {
+                Module::Wave => self.wave.is_some(),
+                Module::Fluid => self.fluid.is_some(),
+            };
+        if do_step && !use_gpu {
             // ---- CPU solvers (Rayon) -> RGBA -> display texture ----
             match self.module {
                 Module::Wave => {
@@ -837,18 +1082,23 @@ impl App {
                     p.osc_value = osc_value;
                     p.osc_x = self.source_pos.0;
                     p.osc_y = self.source_pos.1;
-                    self.wave.step(&self.queue, &mut encoder, &p);
+                    // use_gpu guarantees the Wave GPU sim exists here.
+                    if let Some(wave) = self.wave.as_mut() {
+                        wave.step(&self.queue, &mut encoder, &p);
+                    }
                     // Probe readback every 15 steps, one cell only.
                     if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
-                        let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
-                        encoder.copy_buffer_to_buffer(
-                            self.wave.curr_buffer(),
-                            idx * 4,
-                            &self.probe_staging,
-                            0,
-                            4,
-                        );
-                        schedule_probe = true;
+                        if let Some(wave) = self.wave.as_ref() {
+                            let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
+                            encoder.copy_buffer_to_buffer(
+                                wave.curr_buffer(),
+                                idx * 4,
+                                &self.probe_staging,
+                                0,
+                                4,
+                            );
+                            schedule_probe = true;
+                        }
                     }
                 }
                 Module::Fluid => {
@@ -875,7 +1125,10 @@ impl App {
                             p.splat_b = b;
                         }
                     }
-                    self.fluid.step(&self.queue, &mut encoder, &p);
+                    // use_gpu guarantees the Fluid GPU sim exists here.
+                    if let Some(fluid) = self.fluid.as_mut() {
+                        fluid.step(&self.queue, &mut encoder, &p);
+                    }
                 }
             }
         } else if self.module == Module::Fluid {
@@ -973,6 +1226,13 @@ impl App {
 
         self.queue.submit([encoder.finish()]);
         frame_out.present();
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            crate::log::log(&format!(
+                "first frame rendered (backend={:?}, module={:?})",
+                self.backend, self.module
+            ));
+        }
 
         if schedule_probe && self.probe_pending.is_none() {
             let (tx, rx) = channel();
@@ -988,6 +1248,75 @@ impl App {
         // Drive map callbacks.
         let _ = self.device.poll(wgpu::Maintain::Poll);
     }
+}
+
+/// Add an adapter to the candidate list, deduplicated by
+/// name + device type + backend (the same GPU appears once per backend).
+fn add_candidate(
+    candidates: &mut Vec<wgpu::Adapter>,
+    keys: &mut Vec<String>,
+    adapter: wgpu::Adapter,
+) {
+    let info = adapter.get_info();
+    let key = format!("{:?}|{:?}|{}", info.backend, info.device_type, info.name);
+    if !keys.contains(&key) {
+        keys.push(key);
+        candidates.push(adapter);
+    }
+}
+
+/// Create the GPU sims with validation fault isolation: each sim is built
+/// inside its own error scope; a validation error discards that sim and is
+/// returned as a message instead of poisoning the whole app. The caller
+/// decides whether the session continues on the CPU solvers.
+async fn create_gpu_sims(
+    device: &wgpu::Device,
+    grid: u32,
+    display_view: &wgpu::TextureView,
+) -> (Option<WaveSim>, Option<FluidSim>, Option<String>) {
+    let mut errors: Vec<String> = Vec::new();
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let wave = WaveSim::new(device, grid, grid, display_view);
+    device.poll(wgpu::Maintain::Wait);
+    let wave = match device.pop_error_scope().await {
+        Some(e) => {
+            crate::log::log(&format!("GPU WaveSim creation FAILED: {e}"));
+            errors.push(format!("Wave: {e}"));
+            None
+        }
+        None => Some(wave),
+    };
+
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let fluid = FluidSim::new(device, grid, grid, display_view);
+    device.poll(wgpu::Maintain::Wait);
+    let fluid = match device.pop_error_scope().await {
+        Some(e) => {
+            crate::log::log(&format!("GPU FluidSim creation FAILED: {e}"));
+            errors.push(format!("Fluid: {e}"));
+            None
+        }
+        None => Some(fluid),
+    };
+
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    (wave, fluid, error)
+}
+
+/// Blocking wrapper around create_gpu_sims for the (non-async) UI paths:
+/// backend switches and grid rebuilds. Safe because create_gpu_sims polls
+/// the device with Maintain::Wait before awaiting each pop_error_scope.
+fn create_gpu_sims_blocking(
+    device: &wgpu::Device,
+    grid: u32,
+    display_view: &wgpu::TextureView,
+) -> (Option<WaveSim>, Option<FluidSim>, Option<String>) {
+    pollster::block_on(create_gpu_sims(device, grid, display_view))
 }
 
 fn create_display_texture(device: &wgpu::Device, grid: u32) -> wgpu::Texture {
@@ -1024,15 +1353,28 @@ fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
 }
 
 pub fn run() {
+    // Logging first: release builds have no console, so the log file is
+    // the only place a startup panic can be diagnosed from.
+    crate::log::init();
+    crate::log::install_panic_hook();
+    crate::log::log(&format!(
+        "startup start: Hybrid Sim Studio v0.2.1, log file: {}",
+        crate::log::path().display()
+    ));
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
     let window = Arc::new(
         winit::window::WindowBuilder::new()
-            .with_title("Hybrid Sim Studio v0.2")
+            .with_title("Hybrid Sim Studio v0.2.1")
             .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0))
             .build(&event_loop)
             .expect("window"),
     );
+    crate::log::log("window created (winit)");
     let mut app = pollster::block_on(App::new(window.clone()));
+    crate::log::log(&format!(
+        "App::new done: backend mode decided: mode={:?} backend={:?} adapter={:?}",
+        app.mode, app.backend, app.adapter_name
+    ));
 
     let _ = event_loop.run(move |event, elwt| {
         elwt.set_control_flow(winit::event_loop::ControlFlow::Poll);
