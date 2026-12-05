@@ -1,0 +1,845 @@
+//! Application shell: winit window + egui panel + wgpu surface.
+//! CPU side (hybrid division): UI, obstacle rasterisation bookkeeping,
+//! FPS/step statistics, probe readback handling and graph history.
+//! GPU side: all simulation math (see wave.rs / fluid.rs).
+
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::fluid::{FluidParams, FluidSim};
+use crate::wave::{WaveParams, WaveSim};
+
+pub const PANEL_WIDTH_POINTS: f32 = 280.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Module {
+    Wave,
+    Fluid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brush {
+    Inject,
+    Obstacle,
+    Erase,
+    Probe,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ViewParams {
+    panel_px: f32,
+    window_w: f32,
+    window_h: f32,
+    _pad: f32,
+}
+
+struct App {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    adapter_name: String,
+
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+
+    render_pipeline: wgpu::RenderPipeline,
+    render_bind_group: wgpu::BindGroup,
+    view_uniform: wgpu::Buffer,
+    #[allow(dead_code)]
+    display_texture: wgpu::Texture,
+
+    grid: u32,
+    wave: WaveSim,
+    fluid: FluidSim,
+    obstacles: Vec<f32>,
+    obstacles_dirty: bool,
+
+    module: Module,
+    brush: Brush,
+    playing: bool,
+    single_step: bool,
+    reset_requested: bool,
+
+    wave_damping: f32,
+    wave_speed: f32,
+    oscillator: bool,
+    osc_freq: f32,
+    osc_phase: f32,
+    source_pos: (f32, f32),
+
+    dye_dissipation: f32,
+    vel_dissipation: f32,
+    splat_radius: f32,
+    brush_radius: f32,
+    splat_hue: f32,
+
+    mouse_pos: (f64, f64),
+    mouse_down: bool,
+    prev_grid_pos: Option<(f32, f32)>,
+
+    probe_pos: (u32, u32),
+    probe_value: f32,
+    probe_history: Vec<f32>,
+    probe_staging: wgpu::Buffer,
+    probe_pending: Option<Receiver<()>>,
+    frame_index: u64,
+
+    last_frame: Instant,
+    fps_ema: f32,
+    step_ms_ema: f32,
+}
+
+impl App {
+    async fn new(window: Arc<winit::window::Window>) -> Self {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create surface");
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("no GPU adapter");
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("hybrid-sim device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                },
+                None,
+            )
+            .await
+            .expect("request device");
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        // egui setup
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui_ctx.viewport_id(),
+            &window,
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+
+        // Display texture + sims
+        let grid = 256u32;
+        let display_texture = create_display_texture(&device, grid);
+        let display_view = display_texture.create_view(&Default::default());
+        let wave = WaveSim::new(&device, grid, grid, &display_view);
+        let fluid = FluidSim::new(&device, grid, grid, &display_view);
+
+        // Fullscreen render pipeline sampling the display texture
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sim sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let view_uniform = crate::gpu::uniform_buffer(
+            &device,
+            "view params",
+            &ViewParams {
+                panel_px: PANEL_WIDTH_POINTS,
+                window_w: config.width as f32,
+                window_h: config.height as f32,
+                _pad: 0.0,
+            },
+        );
+        let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("render layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let render_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render bg"),
+            layout: &render_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&display_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: view_uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("display shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/display.wgsl").into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("render layout"),
+            bind_group_layouts: &[&render_layout],
+            push_constant_ranges: &[],
+        });
+        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview: None,
+        });
+
+        let probe_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe staging"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            device,
+            queue,
+            surface,
+            config,
+            adapter_name,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            render_pipeline,
+            render_bind_group,
+            view_uniform,
+            display_texture,
+            grid,
+            wave,
+            fluid,
+            obstacles: vec![0.0; (grid * grid) as usize],
+            obstacles_dirty: true,
+            module: Module::Wave,
+            brush: Brush::Inject,
+            playing: true,
+            single_step: false,
+            reset_requested: false,
+            wave_damping: 0.996,
+            wave_speed: 0.45,
+            oscillator: false,
+            osc_freq: 1.0,
+            osc_phase: 0.0,
+            source_pos: (64.0, 128.0),
+            dye_dissipation: 0.995,
+            vel_dissipation: 0.999,
+            splat_radius: 10.0,
+            brush_radius: 6.0,
+            splat_hue: 0.55,
+            mouse_pos: (0.0, 0.0),
+            mouse_down: false,
+            prev_grid_pos: None,
+            probe_pos: (128, 128),
+            probe_value: 0.0,
+            probe_history: Vec::new(),
+            probe_staging,
+            probe_pending: None,
+            frame_index: 0,
+            last_frame: Instant::now(),
+            fps_ema: 0.0,
+            step_ms_ema: 0.0,
+        }
+    }
+
+    fn rebuild_grid(&mut self, grid: u32) {
+        self.grid = grid;
+        self.display_texture = create_display_texture(&self.device, grid);
+        let view = self.display_texture.create_view(&Default::default());
+        self.wave = WaveSim::new(&self.device, grid, grid, &view);
+        self.fluid = FluidSim::new(&self.device, grid, grid, &view);
+        self.obstacles = vec![0.0; (grid * grid) as usize];
+        self.obstacles_dirty = true;
+        self.probe_pos = (grid / 2, grid / 2);
+        self.source_pos = (grid as f32 * 0.25, grid as f32 * 0.5);
+        self.probe_history.clear();
+        // Rebuild render bind group against the new display texture.
+        // (Sampler and uniform are re-created identically to App::new.)
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sim sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let layout = self.render_pipeline.get_bind_group_layout(0);
+        self.render_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("render bg"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.view_uniform.as_entire_binding(),
+                },
+            ],
+        });
+    }
+
+    fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        if size.width > 0 && size.height > 0 {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    /// Map physical mouse position to grid coordinates, or None if over panel.
+    fn mouse_to_grid(&self, window: &winit::window::Window) -> Option<(f32, f32)> {
+        let scale = window.scale_factor() as f32;
+        let panel_px = PANEL_WIDTH_POINTS * scale;
+        let (mx, my) = (self.mouse_pos.0 as f32, self.mouse_pos.1 as f32);
+        let w = self.config.width as f32;
+        let h = self.config.height as f32;
+        if mx < panel_px || mx >= w || my < 0.0 || my >= h {
+            return None;
+        }
+        let gx = (mx - panel_px) / (w - panel_px) * (self.grid as f32 - 1.0);
+        let gy = my / h * (self.grid as f32 - 1.0);
+        Some((gx, gy))
+    }
+
+    /// CPU-side obstacle rasterisation bookkeeping.
+    fn rasterise_obstacle(&mut self, gx: f32, gy: f32, value: f32) {
+        let r = self.brush_radius;
+        let n = self.grid as i32;
+        let x0 = (gx - r).floor() as i32;
+        let x1 = (gx + r).ceil() as i32;
+        let y0 = (gy - r).floor() as i32;
+        let y1 = (gy + r).ceil() as i32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if x < 0 || y < 0 || x >= n || y >= n {
+                    continue;
+                }
+                let dx = x as f32 - gx;
+                let dy = y as f32 - gy;
+                if dx * dx + dy * dy <= r * r {
+                    self.obstacles[(y * n + x) as usize] = value;
+                }
+            }
+        }
+        self.obstacles_dirty = true;
+    }
+
+    fn poll_probe(&mut self) {
+        if let Some(rx) = &self.probe_pending {
+            if rx.try_recv().is_ok() {
+                let slice = self.probe_staging.slice(..);
+                {
+                    let data = slice.get_mapped_range();
+                    self.probe_value = f32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                }
+                self.probe_staging.unmap();
+                self.probe_history.push(self.probe_value);
+                if self.probe_history.len() > 240 {
+                    self.probe_history.remove(0);
+                }
+                self.probe_pending = None;
+            }
+        }
+    }
+
+    fn frame(&mut self, window: &winit::window::Window) {
+        // FPS statistics (CPU)
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        if dt > 0.0 {
+            let fps = 1.0 / dt;
+            self.fps_ema = if self.fps_ema == 0.0 { fps } else { self.fps_ema * 0.9 + fps * 0.1 };
+        }
+        self.frame_index += 1;
+        self.poll_probe();
+
+        // Mouse -> CPU obstacle bookkeeping / probe placement
+        let grid_pos = self.mouse_to_grid(window);
+        if self.mouse_down {
+            if let Some((gx, gy)) = grid_pos {
+                match self.brush {
+                    Brush::Obstacle => self.rasterise_obstacle(gx, gy, 1.0),
+                    Brush::Erase => self.rasterise_obstacle(gx, gy, 0.0),
+                    Brush::Probe => {
+                        self.probe_pos = (gx as u32, gy as u32);
+                    }
+                    Brush::Inject => {
+                        self.source_pos = (gx, gy);
+                    }
+                }
+            }
+        }
+
+        // ---- egui UI ----
+        let raw_input = self.egui_state.take_egui_input(window);
+        let mut new_grid: Option<u32> = None;
+        let ctx = self.egui_ctx.clone();
+        let full_output = ctx.run(raw_input, |ctx| {
+            egui::SidePanel::left("controls")
+                .exact_width(PANEL_WIDTH_POINTS)
+                .show(ctx, |ui| {
+                    ui.heading("Hybrid Sim Studio");
+                    ui.label(format!("GPU: {}", self.adapter_name));
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.module, Module::Wave, "Wave 波動");
+                        ui.selectable_value(&mut self.module, Module::Fluid, "Fluid 流体");
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.playing { "⏸ Pause" } else { "▶ Play" }).clicked() {
+                            self.playing = !self.playing;
+                        }
+                        if ui.button("Step").clicked() {
+                            self.single_step = true;
+                        }
+                        if ui.button("Reset").clicked() {
+                            self.reset_requested = true;
+                        }
+                    });
+
+                    ui.label("グリッド解像度");
+                    let mut g = self.grid;
+                    egui::ComboBox::from_id_source("grid")
+                        .selected_text(format!("{g} x {g}"))
+                        .show_ui(ui, |ui| {
+                            for v in [128u32, 256, 512] {
+                                ui.selectable_value(&mut g, v, format!("{v} x {v}"));
+                            }
+                        });
+                    if g != self.grid {
+                        new_grid = Some(g);
+                    }
+
+                    ui.separator();
+                    ui.label("ブラシ");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.brush, Brush::Inject, "注入");
+                        ui.selectable_value(&mut self.brush, Brush::Obstacle, "壁");
+                        ui.selectable_value(&mut self.brush, Brush::Erase, "壁消去");
+                        ui.selectable_value(&mut self.brush, Brush::Probe, "プローブ");
+                    });
+                    ui.add(egui::Slider::new(&mut self.brush_radius, 1.0..=24.0).text("ブラシ半径"));
+
+                    ui.separator();
+                    match self.module {
+                        Module::Wave => {
+                            ui.label("Wave パラメータ");
+                            ui.add(egui::Slider::new(&mut self.wave_damping, 0.90..=1.0).text("減衰"));
+                            ui.add(egui::Slider::new(&mut self.wave_speed, 0.05..=0.5).text("波速"));
+                            ui.checkbox(&mut self.oscillator, "連続発振源 (音響プレビュー)");
+                            ui.add(egui::Slider::new(&mut self.osc_freq, 0.1..=5.0).text("発振 Hz"));
+                            ui.label(format!(
+                                "プローブ ({}, {}): {:.4}",
+                                self.probe_pos.0, self.probe_pos.1, self.probe_value
+                            ));
+                            // Probe history graph (CPU draws from readback values)
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(240.0, 60.0),
+                                egui::Sense::hover(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 2.0, egui::Color32::from_gray(24));
+                            let mid = rect.center().y;
+                            painter.line_segment(
+                                [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
+                            );
+                            if self.probe_history.len() > 1 {
+                                let pts: Vec<egui::Pos2> = self
+                                    .probe_history
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, v)| {
+                                        let x = rect.left()
+                                            + (i as f32 / 239.0) * rect.width();
+                                        let y = mid - v.clamp(-1.0, 1.0) * rect.height() * 0.48;
+                                        egui::pos2(x, y)
+                                    })
+                                    .collect();
+                                painter.add(egui::Shape::line(
+                                    pts,
+                                    egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_GREEN),
+                                ));
+                            }
+                        }
+                        Module::Fluid => {
+                            ui.label("Fluid パラメータ");
+                            ui.add(egui::Slider::new(&mut self.dye_dissipation, 0.90..=1.0).text("煙の減衰"));
+                            ui.add(egui::Slider::new(&mut self.vel_dissipation, 0.90..=1.0).text("粘性 (散逸で代用)"));
+                            ui.add(egui::Slider::new(&mut self.splat_radius, 2.0..=32.0).text("注入半径"));
+                            ui.label("ドラッグで煙と力を注入します");
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(format!("FPS: {:.1}", self.fps_ema));
+                    ui.label(format!("ステップ登録時間 (CPU): {:.2} ms", self.step_ms_ema));
+                    ui.label("CPU: UI / 障害物 / 統計 / プローブ解析");
+                    ui.label("GPU: シミュレーション本体 (Compute Shader)");
+                });
+        });
+        self.egui_state
+            .handle_platform_output(window, full_output.platform_output);
+
+        if let Some(g) = new_grid {
+            self.rebuild_grid(g);
+        }
+
+        // ---- Simulation steps (GPU) ----
+        let step_start = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame encoder"),
+            });
+
+        if self.obstacles_dirty {
+            self.wave.upload_obstacles(&self.queue, &self.obstacles);
+            self.fluid.upload_obstacles(&self.queue, &self.obstacles);
+            self.obstacles_dirty = false;
+        }
+        if self.reset_requested {
+            self.wave.clear(&mut encoder);
+            self.fluid.clear(&mut encoder);
+            self.reset_requested = false;
+        }
+
+        let do_step = self.playing || self.single_step;
+        self.single_step = false;
+        let mut schedule_probe = false;
+        if do_step {
+            match self.module {
+                Module::Wave => {
+                    let inject = if self.mouse_down && self.brush == Brush::Inject {
+                        grid_pos.map(|_| 1.6).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let osc_value = if self.oscillator {
+                        self.osc_phase += dt * self.osc_freq * std::f32::consts::TAU;
+                        (self.osc_phase.sin()) * 0.9
+                    } else {
+                        0.0
+                    };
+                    let mut p = WaveParams::default();
+                    p.width = self.grid;
+                    p.height = self.grid;
+                    p.damping = self.wave_damping;
+                    p.speed = self.wave_speed;
+                    if let Some((gx, gy)) = grid_pos {
+                        p.inject_x = gx;
+                        p.inject_y = gy;
+                    }
+                    p.inject_strength = inject;
+                    p.inject_radius = self.brush_radius;
+                    p.osc_value = osc_value;
+                    p.osc_x = self.source_pos.0;
+                    p.osc_y = self.source_pos.1;
+                    self.wave.step(&self.queue, &mut encoder, &p);
+                    // Probe readback every 15 steps, one cell only.
+                    if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
+                        let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
+                        encoder.copy_buffer_to_buffer(
+                            self.wave.curr_buffer(),
+                            idx * 4,
+                            &self.probe_staging,
+                            0,
+                            4,
+                        );
+                        schedule_probe = true;
+                    }
+                }
+                Module::Fluid => {
+                    let mut p = FluidParams::default();
+                    p.width = self.grid;
+                    p.height = self.grid;
+                    p.dye_dissipation = self.dye_dissipation;
+                    p.vel_dissipation = self.vel_dissipation;
+                    p.splat_radius = self.splat_radius;
+                    if self.mouse_down && self.brush == Brush::Inject {
+                        if let Some((gx, gy)) = grid_pos {
+                            p.splat_active = 1.0;
+                            p.splat_x = gx;
+                            p.splat_y = gy;
+                            if let Some((px, py)) = self.prev_grid_pos {
+                                p.splat_dx = (gx - px) * 0.02;
+                                p.splat_dy = (gy - py) * 0.02;
+                            }
+                            // Cycle dye colour slowly (CPU-side bookkeeping).
+                            self.splat_hue = (self.splat_hue + 0.002) % 1.0;
+                            let (r, g, b) = hue_to_rgb(self.splat_hue);
+                            p.splat_r = r;
+                            p.splat_g = g;
+                            p.splat_b = b;
+                        }
+                    }
+                    self.fluid.step(&self.queue, &mut encoder, &p);
+                }
+            }
+        } else if self.module == Module::Fluid {
+            // Keep the display texture fresh even when paused (dye buffer -> texture).
+            let mut p = FluidParams::default();
+            p.width = self.grid;
+            p.height = self.grid;
+            // A zero-force step would still advect; instead do nothing when paused.
+            let _ = &mut p;
+        }
+        self.prev_grid_pos = if self.mouse_down { grid_pos } else { None };
+        let step_ms = step_start.elapsed().as_secs_f32() * 1000.0;
+        self.step_ms_ema = if self.step_ms_ema == 0.0 {
+            step_ms
+        } else {
+            self.step_ms_ema * 0.9 + step_ms * 0.1
+        };
+
+        // ---- Render sim to surface ----
+        let frame_out = match self.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(_) => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+        };
+        let view = frame_out
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // Update view uniform (panel width in physical pixels)
+        let scale = window.scale_factor() as f32;
+        self.queue.write_buffer(
+            &self.view_uniform,
+            0,
+            bytemuck::bytes_of(&ViewParams {
+                panel_px: PANEL_WIDTH_POINTS * scale,
+                window_w: self.config.width as f32,
+                window_h: self.config.height as f32,
+                _pad: 0.0,
+            }),
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sim render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.render_pipeline);
+            pass.set_bind_group(0, &self.render_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // ---- egui render on top ----
+        let paint_jobs = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: window.scale_factor() as f32,
+        };
+        for (id, delta) in &full_output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.device, &self.queue, *id, delta);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut pass, &paint_jobs, &screen_descriptor);
+        }
+        for id in &full_output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.queue.submit([encoder.finish()]);
+        frame_out.present();
+
+        if schedule_probe && self.probe_pending.is_none() {
+            let (tx, rx) = channel();
+            self.probe_staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if result.is_ok() {
+                        let _ = tx.send(());
+                    }
+                });
+            self.probe_pending = Some(rx);
+        }
+        // Drive map callbacks.
+        let _ = self.device.poll(wgpu::Maintain::Poll);
+    }
+}
+
+fn create_display_texture(device: &wgpu::Device, grid: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sim display"),
+        size: wgpu::Extent3d {
+            width: grid,
+            height: grid,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
+    let x = h * 6.0;
+    let i = x.floor() as i32;
+    let f = x - i as f32;
+    match i % 6 {
+        0 => (1.0, f, 0.0),
+        1 => (1.0 - f, 1.0, 0.0),
+        2 => (0.0, 1.0, f),
+        3 => (0.0, 1.0 - f, 1.0),
+        4 => (f, 0.0, 1.0),
+        _ => (1.0, 0.0, 1.0 - f),
+    }
+}
+
+pub fn run() {
+    let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
+    let window = Arc::new(
+        winit::window::WindowBuilder::new()
+            .with_title("Hybrid Sim Studio v0.1")
+            .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0))
+            .build(&event_loop)
+            .expect("window"),
+    );
+    let mut app = pollster::block_on(App::new(window.clone()));
+
+    let _ = event_loop.run(move |event, elwt| {
+        elwt.set_control_flow(winit::event_loop::ControlFlow::Poll);
+        match event {
+            winit::event::Event::WindowEvent { event, .. } => {
+                let _ = app.egui_state.on_window_event(&window, &event);
+                match event {
+                winit::event::WindowEvent::CloseRequested => elwt.exit(),
+                winit::event::WindowEvent::Resized(size) => app.resize(size),
+                winit::event::WindowEvent::CursorMoved { position, .. } => {
+                    app.mouse_pos = (position.x, position.y);
+                }
+                winit::event::WindowEvent::MouseInput { state, button, .. } => {
+                    if button == winit::event::MouseButton::Left {
+                        app.mouse_down = state == winit::event::ElementState::Pressed;
+                        if !app.mouse_down {
+                            app.prev_grid_pos = None;
+                        }
+                    }
+                }
+                winit::event::WindowEvent::RedrawRequested => {
+                    app.frame(&window);
+                }
+                _ => {}
+                }
+            }
+            winit::event::Event::AboutToWait => {
+                window.request_redraw();
+            }
+            _ => {}
+        }
+    });
+}
