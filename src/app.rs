@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::cpu::{CpuFluidSim, CpuWaveSim};
 use crate::fluid::{FluidParams, FluidSim};
 use crate::wave::{WaveParams, WaveSim};
 
@@ -16,6 +17,21 @@ pub const PANEL_WIDTH_POINTS: f32 = 280.0;
 enum Module {
     Wave,
     Fluid,
+}
+
+/// User-selected compute preference (egui panel, in-session only).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComputeMode {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+/// Backend actually running the simulation right now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Gpu,
+    Cpu,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +57,13 @@ struct App {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     adapter_name: String,
+    /// True when wgpu only found a software (CPU/WARP) adapter.
+    software_adapter: bool,
+    mode: ComputeMode,
+    backend: Backend,
+    cpu_wave: CpuWaveSim,
+    cpu_fluid: CpuFluidSim,
+    cpu_rgba: Vec<u8>,
 
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -103,15 +126,33 @@ impl App {
         let surface = instance
             .create_surface(window.clone())
             .expect("create surface");
-        let adapter = instance
+        // Prefer a real high-performance GPU. If none exists, retry with a
+        // software adapter (e.g. WARP on Windows) so the window and egui can
+        // still render while the simulation runs on the CPU solvers.
+        let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
             })
             .await
-            .expect("no GPU adapter");
-        let adapter_name = adapter.get_info().name;
+        {
+            Some(a) => a,
+            None => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::None,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                })
+                .await
+                .expect(
+                    "no GPU adapter and no software (WARP) fallback adapter available — \
+                     Hybrid Sim Studio needs at least a software rendering adapter to open its window",
+                ),
+        };
+        let adapter_info = adapter.get_info();
+        let adapter_name = adapter_info.name.clone();
+        let software_adapter = adapter_info.device_type == wgpu::DeviceType::Cpu;
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -274,6 +315,12 @@ impl App {
             surface,
             config,
             adapter_name,
+            software_adapter,
+            mode: ComputeMode::Auto,
+            backend: if software_adapter { Backend::Cpu } else { Backend::Gpu },
+            cpu_wave: CpuWaveSim::new(grid, grid),
+            cpu_fluid: CpuFluidSim::new(grid, grid),
+            cpu_rgba: Vec::new(),
             egui_ctx,
             egui_state,
             egui_renderer,
@@ -323,6 +370,9 @@ impl App {
         let view = self.display_texture.create_view(&Default::default());
         self.wave = WaveSim::new(&self.device, grid, grid, &view);
         self.fluid = FluidSim::new(&self.device, grid, grid, &view);
+        self.cpu_wave = CpuWaveSim::new(grid, grid);
+        self.cpu_fluid = CpuFluidSim::new(grid, grid);
+        self.cpu_rgba = Vec::new();
         self.obstacles = vec![0.0; (grid * grid) as usize];
         self.obstacles_dirty = true;
         self.probe_pos = (grid / 2, grid / 2);
@@ -355,6 +405,63 @@ impl App {
                 },
             ],
         });
+    }
+
+    /// Backend a given mode resolves to on this machine.
+    fn resolve_backend(&self, mode: ComputeMode) -> Backend {
+        match mode {
+            ComputeMode::Auto => {
+                if self.software_adapter {
+                    Backend::Cpu
+                } else {
+                    Backend::Gpu
+                }
+            }
+            ComputeMode::Gpu => Backend::Gpu,
+            ComputeMode::Cpu => Backend::Cpu,
+        }
+    }
+
+    /// Switch compute mode. Switching backend resets the current
+    /// simulation (state is not transferred between GPU and CPU solvers).
+    fn apply_mode(&mut self, mode: ComputeMode) {
+        self.mode = mode;
+        let backend = self.resolve_backend(mode);
+        if backend != self.backend {
+            self.backend = backend;
+            self.cpu_wave.clear();
+            self.cpu_fluid.clear();
+            self.reset_requested = true;
+            self.probe_history.clear();
+            self.probe_value = 0.0;
+        }
+    }
+
+    /// Upload the CPU solvers' RGBA output to the display texture.
+    fn upload_cpu_display(&mut self) {
+        match self.module {
+            Module::Wave => self.cpu_wave.render_rgba(&mut self.cpu_rgba),
+            Module::Fluid => self.cpu_fluid.render_rgba(&mut self.cpu_rgba),
+        }
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &self.display_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.cpu_rgba,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * self.grid),
+                rows_per_image: Some(self.grid),
+            },
+            wgpu::Extent3d {
+                width: self.grid,
+                height: self.grid,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
@@ -451,15 +558,40 @@ impl App {
         }
 
         // ---- egui UI ----
+        let module_before = self.module;
         let raw_input = self.egui_state.take_egui_input(window);
         let mut new_grid: Option<u32> = None;
+        let mut new_mode: Option<ComputeMode> = None;
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run(raw_input, |ctx| {
             egui::SidePanel::left("controls")
                 .exact_width(PANEL_WIDTH_POINTS)
                 .show(ctx, |ui| {
                     ui.heading("Hybrid Sim Studio");
-                    ui.label(format!("GPU: {}", self.adapter_name));
+                    match self.backend {
+                        Backend::Gpu => {
+                            ui.label(format!("Backend: GPU ({})", self.adapter_name));
+                        }
+                        Backend::Cpu => {
+                            ui.label(format!(
+                                "Backend: CPU (Rayon, {} threads)",
+                                rayon::current_num_threads()
+                            ));
+                            ui.label(format!("描画アダプタ: {}", self.adapter_name));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        let mut m = self.mode;
+                        ui.selectable_value(&mut m, ComputeMode::Auto, "Auto")
+                            .on_hover_text("GPUがあればGPU、無ければCPUで計算します");
+                        ui.selectable_value(&mut m, ComputeMode::Gpu, "GPU")
+                            .on_hover_text("バックエンドを切り替えると現在のシミュレーションはリセットされます");
+                        ui.selectable_value(&mut m, ComputeMode::Cpu, "CPU")
+                            .on_hover_text("バックエンドを切り替えると現在のシミュレーションはリセットされます");
+                        if m != self.mode {
+                            new_mode = Some(m);
+                        }
+                    });
                     ui.separator();
 
                     ui.horizontal(|ui| {
@@ -554,9 +686,17 @@ impl App {
 
                     ui.separator();
                     ui.label(format!("FPS: {:.1}", self.fps_ema));
-                    ui.label(format!("ステップ登録時間 (CPU): {:.2} ms", self.step_ms_ema));
-                    ui.label("CPU: UI / 障害物 / 統計 / プローブ解析");
-                    ui.label("GPU: シミュレーション本体 (Compute Shader)");
+                    ui.label(format!("ステップ時間: {:.2} ms", self.step_ms_ema));
+                    match self.backend {
+                        Backend::Gpu => {
+                            ui.label("CPU: UI / 障害物 / 統計 / プローブ解析");
+                            ui.label("GPU: シミュレーション本体 (Compute Shader)");
+                        }
+                        Backend::Cpu => {
+                            ui.label("CPU: UI / 障害物 / 統計 + シミュレーション本体 (Rayon)");
+                            ui.label("GPU: 表示のみ (テクスチャ描画)");
+                        }
+                    }
                 });
         });
         self.egui_state
@@ -564,6 +704,13 @@ impl App {
 
         if let Some(g) = new_grid {
             self.rebuild_grid(g);
+        }
+        if let Some(m) = new_mode {
+            self.apply_mode(m);
+        }
+        if self.module != module_before && self.backend == Backend::Cpu {
+            // Show the newly selected module's CPU field right away.
+            self.upload_cpu_display();
         }
 
         // ---- Simulation steps (GPU) ----
@@ -577,18 +724,92 @@ impl App {
         if self.obstacles_dirty {
             self.wave.upload_obstacles(&self.queue, &self.obstacles);
             self.fluid.upload_obstacles(&self.queue, &self.obstacles);
+            self.cpu_wave.set_obstacles(&self.obstacles);
+            self.cpu_fluid.set_obstacles(&self.obstacles);
             self.obstacles_dirty = false;
         }
         if self.reset_requested {
             self.wave.clear(&mut encoder);
             self.fluid.clear(&mut encoder);
+            self.cpu_wave.clear();
+            self.cpu_fluid.clear();
             self.reset_requested = false;
+            if self.backend == Backend::Cpu {
+                // Show the cleared field immediately, even while paused.
+                self.upload_cpu_display();
+            }
         }
 
         let do_step = self.playing || self.single_step;
         self.single_step = false;
         let mut schedule_probe = false;
-        if do_step {
+        if do_step && self.backend == Backend::Cpu {
+            // ---- CPU solvers (Rayon) -> RGBA -> display texture ----
+            match self.module {
+                Module::Wave => {
+                    let inject = if self.mouse_down && self.brush == Brush::Inject {
+                        grid_pos.map(|_| 1.6).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let osc_value = if self.oscillator {
+                        self.osc_phase += dt * self.osc_freq * std::f32::consts::TAU;
+                        (self.osc_phase.sin()) * 0.9
+                    } else {
+                        0.0
+                    };
+                    let mut p = WaveParams::default();
+                    p.width = self.grid;
+                    p.height = self.grid;
+                    p.damping = self.wave_damping;
+                    p.speed = self.wave_speed;
+                    if let Some((gx, gy)) = grid_pos {
+                        p.inject_x = gx;
+                        p.inject_y = gy;
+                    }
+                    p.inject_strength = inject;
+                    p.inject_radius = self.brush_radius;
+                    p.osc_value = osc_value;
+                    p.osc_x = self.source_pos.0;
+                    p.osc_y = self.source_pos.1;
+                    self.cpu_wave.step(&p);
+                    // Probe reads the CPU array directly — no staging buffer.
+                    self.probe_value = self.cpu_wave.probe(self.probe_pos.0, self.probe_pos.1);
+                    if self.frame_index % 15 == 0 {
+                        self.probe_history.push(self.probe_value);
+                        if self.probe_history.len() > 240 {
+                            self.probe_history.remove(0);
+                        }
+                    }
+                }
+                Module::Fluid => {
+                    let mut p = FluidParams::default();
+                    p.width = self.grid;
+                    p.height = self.grid;
+                    p.dye_dissipation = self.dye_dissipation;
+                    p.vel_dissipation = self.vel_dissipation;
+                    p.splat_radius = self.splat_radius;
+                    if self.mouse_down && self.brush == Brush::Inject {
+                        if let Some((gx, gy)) = grid_pos {
+                            p.splat_active = 1.0;
+                            p.splat_x = gx;
+                            p.splat_y = gy;
+                            if let Some((px, py)) = self.prev_grid_pos {
+                                p.splat_dx = (gx - px) * 0.02;
+                                p.splat_dy = (gy - py) * 0.02;
+                            }
+                            self.splat_hue = (self.splat_hue + 0.002) % 1.0;
+                            let (r, g, b) = hue_to_rgb(self.splat_hue);
+                            p.splat_r = r;
+                            p.splat_g = g;
+                            p.splat_b = b;
+                        }
+                    }
+                    self.cpu_fluid.step(&p);
+                }
+            }
+            self.upload_cpu_display();
+        } else if do_step {
             match self.module {
                 Module::Wave => {
                     let inject = if self.mouse_down && self.brush == Brush::Inject {
@@ -781,7 +1002,9 @@ fn create_display_texture(device: &wgpu::Device, grid: u32) -> wgpu::Texture {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
@@ -804,7 +1027,7 @@ pub fn run() {
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
     let window = Arc::new(
         winit::window::WindowBuilder::new()
-            .with_title("Hybrid Sim Studio v0.1")
+            .with_title("Hybrid Sim Studio v0.2")
             .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0))
             .build(&event_loop)
             .expect("window"),

@@ -1,0 +1,482 @@
+//! CPU solvers (Rayon-parallel) replicating the GPU WGSL semantics.
+//!
+//! These are the fallback / hybrid partners of `wave.rs` and `fluid.rs`:
+//! same equations, same parameter structs, same colour mapping. Used when
+//! the user selects CPU mode, or automatically (Auto) when no real GPU
+//! adapter is available and wgpu fell back to a software adapter.
+//!
+//! Deliberate divergences from the GPU version are listed in DESIGN.md;
+//! in short: arithmetic is identical f32 math, but cell loops run over
+//! Rayon row-parallel iterators instead of GPU workgroups, so floating
+//! point summation order inside a cell is the same (per-cell formulas are
+//! unchanged) and results should match the GPU version closely.
+
+use rayon::prelude::*;
+
+use crate::fluid::{FluidParams, PRESSURE_ITERATIONS};
+use crate::wave::WaveParams;
+
+fn clamp_idx(x: i32, y: i32, w: u32, h: u32) -> usize {
+    let cx = x.clamp(0, w as i32 - 1) as usize;
+    let cy = y.clamp(0, h as i32 - 1) as usize;
+    cy * w as usize + cx
+}
+
+fn to_byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0) as u8
+}
+
+// ---------------------------------------------------------------- Wave
+
+pub struct CpuWaveSim {
+    pub width: u32,
+    pub height: u32,
+    curr: Vec<f32>,
+    prev: Vec<f32>,
+    next: Vec<f32>,
+    obstacle: Vec<f32>,
+}
+
+impl CpuWaveSim {
+    pub fn new(width: u32, height: u32) -> Self {
+        let n = (width * height) as usize;
+        Self {
+            width,
+            height,
+            curr: vec![0.0; n],
+            prev: vec![0.0; n],
+            next: vec![0.0; n],
+            obstacle: vec![0.0; n],
+        }
+    }
+
+    pub fn set_obstacles(&mut self, data: &[f32]) {
+        self.obstacle.copy_from_slice(data);
+    }
+
+    pub fn clear(&mut self) {
+        for buf in [&mut self.curr, &mut self.prev, &mut self.next] {
+            buf.par_iter_mut().for_each(|v| *v = 0.0);
+        }
+    }
+
+    pub fn probe(&self, x: u32, y: u32) -> f32 {
+        let x = x.min(self.width - 1);
+        let y = y.min(self.height - 1);
+        self.curr[(y * self.width + x) as usize]
+    }
+
+    /// One step, mirroring src/shaders/wave.wgsl.
+    pub fn step(&mut self, params: &WaveParams) {
+        let (w, h) = (self.width, self.height);
+        let curr = &self.curr;
+        let prev = &self.prev;
+        let obstacle = &self.obstacle;
+        let speed2 = params.speed * params.speed;
+        self.next
+            .par_chunks_mut(w as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y = y as i32;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let x = x as i32;
+                    let i = clamp_idx(x, y, w, h);
+                    if obstacle[i] > 0.5 {
+                        *out = 0.0;
+                        continue;
+                    }
+                    let c = curr[i];
+                    let lap = curr[clamp_idx(x - 1, y, w, h)]
+                        + curr[clamp_idx(x + 1, y, w, h)]
+                        + curr[clamp_idx(x, y - 1, w, h)]
+                        + curr[clamp_idx(x, y + 1, w, h)]
+                        - 4.0 * c;
+                    let mut v = (2.0 * c - prev[i] + speed2 * lap) * params.damping;
+                    if params.inject_strength != 0.0 {
+                        let dx = x as f32 - params.inject_x;
+                        let dy = y as f32 - params.inject_y;
+                        let r2 = (params.inject_radius * params.inject_radius).max(1.0);
+                        v += params.inject_strength * (-(dx * dx + dy * dy) / r2).exp();
+                    }
+                    if params.osc_value != 0.0 {
+                        let dx = x as f32 - params.osc_x;
+                        let dy = y as f32 - params.osc_y;
+                        let r2 = (params.osc_radius * params.osc_radius).max(1.0);
+                        v += params.osc_value * (-(dx * dx + dy * dy) / r2).exp();
+                    }
+                    *out = v;
+                }
+            });
+        // Rotate buffers: next -> curr, curr -> prev, prev -> scratch.
+        std::mem::swap(&mut self.curr, &mut self.next);
+        std::mem::swap(&mut self.prev, &mut self.next);
+    }
+
+    /// Colour mapping matching wave.wgsl display output.
+    pub fn render_rgba(&self, out: &mut Vec<u8>) {
+        out.resize((self.width * self.height * 4) as usize, 0);
+        out.par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(i, px)| {
+                if self.obstacle[i] > 0.5 {
+                    px[0] = to_byte(0.35);
+                    px[1] = to_byte(0.35);
+                    px[2] = to_byte(0.38);
+                } else {
+                    let v = self.curr[i];
+                    px[0] = to_byte(v * 1.6);
+                    px[1] = to_byte(v.abs() * 0.35);
+                    px[2] = to_byte(-v * 1.6);
+                }
+                px[3] = 255;
+            });
+    }
+}
+
+// ---------------------------------------------------------------- Fluid
+
+fn sample2(data: &[[f32; 2]], px: f32, py: f32, w: u32, h: u32) -> [f32; 2] {
+    let x0 = px.floor() as i32;
+    let y0 = py.floor() as i32;
+    let fx = px - x0 as f32;
+    let fy = py - y0 as f32;
+    let a = data[clamp_idx(x0, y0, w, h)];
+    let b = data[clamp_idx(x0 + 1, y0, w, h)];
+    let c = data[clamp_idx(x0, y0 + 1, w, h)];
+    let d = data[clamp_idx(x0 + 1, y0 + 1, w, h)];
+    [
+        (a[0] * (1.0 - fx) + b[0] * fx) * (1.0 - fy) + (c[0] * (1.0 - fx) + d[0] * fx) * fy,
+        (a[1] * (1.0 - fx) + b[1] * fx) * (1.0 - fy) + (c[1] * (1.0 - fx) + d[1] * fx) * fy,
+    ]
+}
+
+fn sample4(data: &[[f32; 4]], px: f32, py: f32, w: u32, h: u32) -> [f32; 4] {
+    let x0 = px.floor() as i32;
+    let y0 = py.floor() as i32;
+    let fx = px - x0 as f32;
+    let fy = py - y0 as f32;
+    let a = data[clamp_idx(x0, y0, w, h)];
+    let b = data[clamp_idx(x0 + 1, y0, w, h)];
+    let c = data[clamp_idx(x0, y0 + 1, w, h)];
+    let d = data[clamp_idx(x0 + 1, y0 + 1, w, h)];
+    let mut out = [0.0; 4];
+    for k in 0..4 {
+        out[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy)
+            + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
+    }
+    out
+}
+
+pub struct CpuFluidSim {
+    pub width: u32,
+    pub height: u32,
+    vel: Vec<[f32; 2]>,
+    vel_next: Vec<[f32; 2]>,
+    dye: Vec<[f32; 4]>,
+    dye_next: Vec<[f32; 4]>,
+    pressure: [Vec<f32>; 2],
+    divergence: Vec<f32>,
+    obstacle: Vec<f32>,
+}
+
+impl CpuFluidSim {
+    pub fn new(width: u32, height: u32) -> Self {
+        let n = (width * height) as usize;
+        Self {
+            width,
+            height,
+            vel: vec![[0.0; 2]; n],
+            vel_next: vec![[0.0; 2]; n],
+            dye: vec![[0.0; 4]; n],
+            dye_next: vec![[0.0; 4]; n],
+            pressure: [vec![0.0; n], vec![0.0; n]],
+            divergence: vec![0.0; n],
+            obstacle: vec![0.0; n],
+        }
+    }
+
+    pub fn set_obstacles(&mut self, data: &[f32]) {
+        self.obstacle.copy_from_slice(data);
+    }
+
+    pub fn clear(&mut self) {
+        self.vel.par_iter_mut().for_each(|v| *v = [0.0; 2]);
+        self.dye.par_iter_mut().for_each(|v| *v = [0.0; 4]);
+        self.pressure[0].par_iter_mut().for_each(|v| *v = 0.0);
+        self.pressure[1].par_iter_mut().for_each(|v| *v = 0.0);
+        self.divergence.par_iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// Diagnostic helper, exercised by the unit tests.
+    #[allow(dead_code)]
+    pub fn total_dye(&self) -> f32 {
+        self.dye.iter().map(|d| d[0] + d[1] + d[2]).sum()
+    }
+
+    /// Diagnostic helper, exercised by the unit tests.
+    #[allow(dead_code)]
+    pub fn all_finite(&self) -> bool {
+        self.vel.iter().all(|v| v[0].is_finite() && v[1].is_finite())
+            && self.dye.iter().all(|d| d.iter().all(|v| v.is_finite()))
+    }
+
+    /// One step, mirroring the fluid WGSL pass order in fluid.rs:
+    /// splat -> advect vel -> advect dye -> divergence -> pressure
+    /// Jacobi x20 -> gradient subtraction.
+    pub fn step(&mut self, params: &FluidParams) {
+        let (w, h) = (self.width, self.height);
+        let wu = w as usize;
+
+        // 0. Pressure cleared each step (GPU clears both buffers).
+        self.pressure[0].par_iter_mut().for_each(|v| *v = 0.0);
+        self.pressure[1].par_iter_mut().for_each(|v| *v = 0.0);
+
+        // 1. Splat (in place).
+        if params.splat_active != 0.0 {
+            let r2 = (params.splat_radius * params.splat_radius).max(1.0);
+            let (sx, sy) = (params.splat_x, params.splat_y);
+            let (sdx, sdy) = (params.splat_dx, params.splat_dy);
+            let (sr, sg, sb) = (params.splat_r, params.splat_g, params.splat_b);
+            self.vel
+                .par_chunks_mut(wu)
+                .zip(self.dye.par_chunks_mut(wu))
+                .enumerate()
+                .for_each(|(y, (vrow, drow))| {
+                    for x in 0..wu {
+                        let dx = x as f32 - sx;
+                        let dy = y as f32 - sy;
+                        let fall = (-(dx * dx + dy * dy) / r2).exp();
+                        vrow[x][0] += sdx * fall * 220.0;
+                        vrow[x][1] += sdy * fall * 220.0;
+                        drow[x][0] += sr * fall * 0.9;
+                        drow[x][1] += sg * fall * 0.9;
+                        drow[x][2] += sb * fall * 0.9;
+                        drow[x][3] += fall * 0.9;
+                    }
+                });
+        }
+
+        // 2. Advect velocity (semi-Lagrangian, bilinear).
+        {
+            let vel = &self.vel;
+            let dt = params.dt;
+            let diss = params.vel_dissipation;
+            self.vel_next
+                .par_chunks_mut(wu)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let v = vel[y * wu + x];
+                        let s = sample2(vel, x as f32 - dt * v[0], y as f32 - dt * v[1], w, h);
+                        *out = [s[0] * diss, s[1] * diss];
+                    }
+                });
+        }
+        std::mem::swap(&mut self.vel, &mut self.vel_next);
+
+        // 3. Advect dye using the new velocity.
+        {
+            let dye = &self.dye;
+            let vel = &self.vel;
+            let dt = params.dt;
+            let diss = params.dye_dissipation;
+            self.dye_next
+                .par_chunks_mut(wu)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let v = vel[y * wu + x];
+                        let s = sample4(dye, x as f32 - dt * v[0], y as f32 - dt * v[1], w, h);
+                        *out = [s[0] * diss, s[1] * diss, s[2] * diss, s[3] * diss];
+                    }
+                });
+        }
+        std::mem::swap(&mut self.dye, &mut self.dye_next);
+
+        // 4. Divergence.
+        {
+            let vel = &self.vel;
+            let obstacle = &self.obstacle;
+            self.divergence
+                .par_chunks_mut(wu)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let y = y as i32;
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let x = x as i32;
+                        let i = clamp_idx(x, y, w, h);
+                        if obstacle[i] > 0.5 {
+                            *out = 0.0;
+                        } else {
+                            let l = vel[clamp_idx(x - 1, y, w, h)][0];
+                            let r = vel[clamp_idx(x + 1, y, w, h)][0];
+                            let b = vel[clamp_idx(x, y - 1, w, h)][1];
+                            let t = vel[clamp_idx(x, y + 1, w, h)][1];
+                            *out = -0.5 * ((r - l) + (t - b));
+                        }
+                    }
+                });
+        }
+
+        // 5. Pressure Jacobi (even count -> result returns to pressure[0]).
+        let mut p_cur = 0usize;
+        for _ in 0..PRESSURE_ITERATIONS {
+            let (lo, hi) = self.pressure.split_at_mut(1);
+            let (pin, pout): (&Vec<f32>, &mut Vec<f32>) = if p_cur == 0 {
+                (&lo[0], &mut hi[0])
+            } else {
+                (&hi[0], &mut lo[0])
+            };
+            let div = &self.divergence;
+            pout.par_chunks_mut(wu).enumerate().for_each(|(y, row)| {
+                let y = y as i32;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let x = x as i32;
+                    let l = pin[clamp_idx(x - 1, y, w, h)];
+                    let r = pin[clamp_idx(x + 1, y, w, h)];
+                    let b = pin[clamp_idx(x, y - 1, w, h)];
+                    let t = pin[clamp_idx(x, y + 1, w, h)];
+                    *out = (l + r + b + t + div[clamp_idx(x, y, w, h)]) * 0.25;
+                }
+            });
+            p_cur = 1 - p_cur;
+        }
+
+        // 6. Gradient subtraction.
+        {
+            let pressure = &self.pressure[0];
+            let obstacle = &self.obstacle;
+            self.vel
+                .par_chunks_mut(wu)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let y = y as i32;
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let x = x as i32;
+                        let i = clamp_idx(x, y, w, h);
+                        if obstacle[i] > 0.5 {
+                            *out = [0.0, 0.0];
+                        } else {
+                            let l = pressure[clamp_idx(x - 1, y, w, h)];
+                            let r = pressure[clamp_idx(x + 1, y, w, h)];
+                            let b = pressure[clamp_idx(x, y - 1, w, h)];
+                            let t = pressure[clamp_idx(x, y + 1, w, h)];
+                            out[0] -= 0.5 * (r - l);
+                            out[1] -= 0.5 * (t - b);
+                        }
+                    }
+                });
+        }
+    }
+
+    /// Colour mapping matching fluid_display.wgsl (dye rgb, grey walls).
+    pub fn render_rgba(&self, out: &mut Vec<u8>) {
+        out.resize((self.width * self.height * 4) as usize, 0);
+        out.par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(i, px)| {
+                if self.obstacle[i] > 0.5 {
+                    px[0] = to_byte(0.35);
+                    px[1] = to_byte(0.35);
+                    px[2] = to_byte(0.38);
+                } else {
+                    let d = self.dye[i];
+                    px[0] = to_byte(d[0]);
+                    px[1] = to_byte(d[1]);
+                    px[2] = to_byte(d[2]);
+                }
+                px[3] = 255;
+            });
+    }
+}
+
+// ---------------------------------------------------------------- Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wave_params(w: u32, h: u32) -> WaveParams {
+        let mut p = WaveParams::default();
+        p.width = w;
+        p.height = h;
+        p
+    }
+
+    #[test]
+    fn wave_pulse_propagates_and_stays_finite() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuWaveSim::new(w, h);
+        let mut p = wave_params(w, h);
+        // Inject a pulse at the centre on the first step only.
+        p.inject_x = 32.0;
+        p.inject_y = 32.0;
+        p.inject_strength = 1.6;
+        p.inject_radius = 6.0;
+        sim.step(&p);
+        let centre = sim.probe(32, 32);
+        assert!(centre != 0.0, "centre amplitude must be non-zero after pulse");
+        assert!(centre.is_finite());
+
+        p.inject_strength = 0.0;
+        for _ in 0..30 {
+            sim.step(&p);
+        }
+        // Wave must have propagated away from the centre.
+        let away = sim.probe(42, 32);
+        assert!(away != 0.0, "cell away from centre must become non-zero");
+        assert!(sim.curr.iter().all(|v| v.is_finite()), "all values finite");
+        // Render produces the expected buffer size.
+        let mut rgba = Vec::new();
+        sim.render_rgba(&mut rgba);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn wave_obstacle_stays_zero() {
+        let (w, h) = (32u32, 32u32);
+        let mut sim = CpuWaveSim::new(w, h);
+        let mut obs = vec![0.0f32; (w * h) as usize];
+        obs[(16 * w + 16) as usize] = 1.0;
+        sim.set_obstacles(&obs);
+        let mut p = wave_params(w, h);
+        p.inject_x = 16.0;
+        p.inject_y = 16.0;
+        p.inject_strength = 1.6;
+        sim.step(&p);
+        assert_eq!(sim.probe(16, 16), 0.0);
+    }
+
+    #[test]
+    fn fluid_splat_adds_dye_and_stays_finite() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuFluidSim::new(w, h);
+        let mut p = FluidParams::default();
+        p.width = w;
+        p.height = h;
+        assert_eq!(sim.total_dye(), 0.0);
+
+        p.splat_active = 1.0;
+        p.splat_x = 32.0;
+        p.splat_y = 32.0;
+        p.splat_dx = 0.5;
+        p.splat_dy = 0.25;
+        p.splat_radius = 10.0;
+        sim.step(&p);
+        let after_splat = sim.total_dye();
+        assert!(after_splat > 0.0, "splat must increase total dye");
+        assert!(sim.all_finite());
+
+        p.splat_active = 0.0;
+        for _ in 0..10 {
+            sim.step(&p);
+        }
+        assert!(sim.all_finite(), "velocity/dye stay finite after steps");
+        assert!(sim.total_dye() > 0.0, "dye persists (dissipation < 1 but > 0)");
+
+        let mut rgba = Vec::new();
+        sim.render_rgba(&mut rgba);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(rgba.chunks(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+    }
+}
