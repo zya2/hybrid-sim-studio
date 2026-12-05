@@ -1,4 +1,4 @@
-# Hybrid Sim Studio v0.2
+# Hybrid Sim Studio v0.2.1
 
 CPU と GPU を両方使う、GUI 完結型の 2D シミュレーションソフトです。
 コマンドライン引数は不要で、起動したら画面の中だけで操作できます。
@@ -46,9 +46,22 @@ exe だけ欲しい場合は `cargo build --release` で `target/release/hybrid-
 | ブラシ「プローブ」+ 左クリック | Wave のプローブ位置を置く |
 | スライダー | 減衰・波速・発振周波数・煙の減衰・粘性・注入半径など |
 
+## トラブルシューティング
+
+**白い画面が出て落ちる / 起動しない場合**
+
+v0.2.1 から、起動の各段階とエラーがログファイル `hybrid-sim-studio.log` に記録されるようになりました（リリース版はコンソールが無いため、原因はこのログでしか分かりません）。
+
+- ログの場所: exe と同じフォルダ。そこに書けない場合は一時フォルダ（`%TEMP%\hybrid-sim-studio.log`）
+- ログには、検出された GPU アダプタの一覧（名前・種別・バックエンド Dx12/Vulkan/Gl）、選ばれたアダプタ、デバイス作成の成否、サーフェス形式、GPU 初期化の成否、panic の内容と場所が記録されます
+- 落ちる場合は、この `hybrid-sim-studio.log` の中身を送ってください
+
+また v0.2.1 では起動処理自体も防御的にしました: デバイス作成に失敗したら次のアダプタを試す、GPU 初期化に失敗したら CPU モードで起動を続ける、要求 limits を控えめな downlevel 既定にする、などです。GPU 初期化エラー時はパネルに赤字で表示され、CPU モードはそのまま使えます。
+
 ## 構成
 
 - `src/main.rs` — エントリ（Windows でコンソール窓を出さない設定）
+- `src/log.rs` — std のみのファイルロガー（`hybrid-sim-studio.log`、panic フック含む）
 - `src/app.rs` — ウィンドウ、egui パネル、描画、バックエンド切替、プローブ、統計
 - `src/wave.rs` / `src/fluid.rs` — GPU シミュレーション本体
 - `src/cpu.rs` — CPU ソルバー（Wave / Fluid、Rayon 並列、GPU 版と同じ方程式）

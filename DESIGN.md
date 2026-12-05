@@ -81,6 +81,34 @@ CPU モードでは同じ履歴グラフを CPU 配列の直接読みで更新�
 
 既知の簡略化: 粘性は速度散逸で代用。渦度増強（vorticity confinement）なし。
 
+## 起動の防御と診断（v0.2.1〜）
+
+実機（Surface Laptop 5 / Iris Xe 内蔵 GPU のみ）で v0.2.0 が白画面で
+落ちた件を受けたホットフィックス。シミュレーションの挙動は不変。
+
+- **ファイルログ**: `src/log.rs`（std のみ、新規依存なし）。起動の各段階、
+  列挙した全アダプタ（名前・device_type・backend=Dx12/Vulkan/Gl）、
+  選んだアダプタ、デバイス作成（features/limits 要約）、サーフェス
+  capabilities と選択形式、egui 初期化、GPU/CPU sim 生成、バックエンド
+  決定、初回フレーム描画を `hybrid-sim-studio.log`（exe の隣、書けなければ
+  temp）へ 1 行ずつ flush 付きで記録。panic フックが panic 内容と場所を、
+  `device.on_uncaptured_error` が wgpu エラーを同じログへ追記する。
+- **デバイス取得のリトライ**: 候補は HighPerformance の request_adapter
+  結果 →（無ければ）ソフトウェア fallback → 列挙した全アダプタの順。
+  `request_device` が失敗したらログに残して次の候補を試し、全滅時のみ終了。
+  要求 limits は `Limits::downlevel_defaults().using_resolution(adapter.limits())`
+  に下げた（従来は `Limits::default()`）。
+- **サーフェス防御**: capabilities（formats / alpha_modes / present_modes の
+  件数と中身）をログに残してから選択。formats が空なら明示メッセージで終了、
+  alpha_modes が空なら Opaque で代替。
+- **GPU sim の障害分離と遅延生成**: WaveSim / FluidSim は
+  `Option` 化し、各生成を Validation エラースコープで囲む。失敗した sim は
+  None になり、そのモジュールはフレーム単位で CPU ステップにフォールバック。
+  初期バックエンドが CPU の場合は GPU sim を生成せず、GPU/Auto へ
+  切り替えた時点で遅延生成する（グリッド再構築時も GPU バックエンド時のみ再生成）。
+  エラー文字列は `gpu_error` としてパネルに赤字表示し、CPU モードの
+  利用可能性を併記する。
+
 ## ロードマップ
 
 - **v0.2 CPU フォールバック（実装済み）**: CPU ソルバー（Rayon）と
