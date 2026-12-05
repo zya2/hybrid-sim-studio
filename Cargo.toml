@@ -1,0 +1,21 @@
+[package]
+name = "hybrid-sim-studio"
+version = "0.1.0"
+edition = "2021"
+description = "GUI-complete CPU+GPU hybrid simulation studio (wave + fluid) in Rust/wgpu/egui"
+license = "MIT"
+
+[dependencies]
+wgpu = "0.20"
+winit = "0.29"
+egui = "0.28"
+egui-wgpu = "0.28"
+egui-winit = "0.28"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.3"
+
+[dev-dependencies]
+naga = { version = "0.20", features = ["wgsl-in"] }
+
+[profile.release]
+opt-level = 3
