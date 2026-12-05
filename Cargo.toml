@@ -1,6 +1,6 @@
 [package]
 name = "hybrid-sim-studio"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "GUI-complete CPU+GPU hybrid simulation studio (wave + fluid) in Rust/wgpu/egui"
 license = "MIT"
@@ -13,6 +13,7 @@ egui-wgpu = "0.28"
 egui-winit = "0.28"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"
+rayon = "1"
 
 [dev-dependencies]
 naga = { version = "0.20", features = ["wgsl-in"] }
