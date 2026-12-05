@@ -1,0 +1,41 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test shader validation
+        run: cargo test --test shader_validation
+      - name: Build release
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/hybrid-sim-studio.exe -DestinationPath hybrid-sim-studio-windows-x86_64.zip
+          $h = (Get-FileHash hybrid-sim-studio-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  hybrid-sim-studio-windows-x86_64.zip" | Out-File -Encoding ascii hybrid-sim-studio-windows-x86_64.zip.sha256
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hybrid-sim-studio-windows-x86_64
+          path: |
+            hybrid-sim-studio-windows-x86_64.zip
+            hybrid-sim-studio-windows-x86_64.zip.sha256
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hybrid-sim-studio-windows-x86_64.zip
+            hybrid-sim-studio-windows-x86_64.zip.sha256
