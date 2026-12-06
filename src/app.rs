@@ -1196,12 +1196,27 @@ impl App {
             .tessellate(full_output.shapes, full_output.pixels_per_point);
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: window.scale_factor() as f32,
+            // Use the tessellation's pixels_per_point (not the window scale
+            // factor, which can diverge) so update_buffers/render agree with
+            // the geometry egui produced.
+            pixels_per_point: full_output.pixels_per_point,
         };
         for (id, delta) in &full_output.textures_delta.set {
             self.egui_renderer
                 .update_texture(&self.device, &self.queue, *id, delta);
         }
+        // Required before Renderer::render: (re)build the vertex/index
+        // buffers for this frame's paint jobs. Without this call the
+        // renderer's buffer slices are empty and render() panics on
+        // `index_buffer_slices.next().unwrap()` (egui-wgpu renderer.rs) on
+        // the very first frame — the v0.2.0/v0.2.1 white-screen crash.
+        self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui render"),
