@@ -502,7 +502,7 @@ impl CpuAcousticSim {
         let curr = &self.curr;
         let prev = &self.prev;
         let obstacle = &self.obstacle;
-        let c2 = params.courant * params.courant;
+        let (coef_x, coef_y) = (params.coef_x, params.coef_y);
         let loss = 1.0 - 0.5 * params.absorption;
         self.next
             .par_chunks_mut(w as usize)
@@ -517,12 +517,13 @@ impl CpuAcousticSim {
                         continue;
                     }
                     let c = curr[i];
-                    let lap = curr[clamp_idx(x - 1, y, w, h)]
+                    let lap_x = curr[clamp_idx(x - 1, y, w, h)]
                         + curr[clamp_idx(x + 1, y, w, h)]
-                        + curr[clamp_idx(x, y - 1, w, h)]
+                        - 2.0 * c;
+                    let lap_y = curr[clamp_idx(x, y - 1, w, h)]
                         + curr[clamp_idx(x, y + 1, w, h)]
-                        - 4.0 * c;
-                    let mut v = 2.0 * c - prev[i] + c2 * lap;
+                        - 2.0 * c;
+                    let mut v = 2.0 * c - prev[i] + coef_x * lap_x + coef_y * lap_y;
                     if params.inject_strength != 0.0 {
                         let dx = x as f32 - params.inject_x;
                         let dy = y as f32 - params.inject_y;

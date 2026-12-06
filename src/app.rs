@@ -8,11 +8,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::acoustic::{
-    acoustic_grid_params, estimate_rt60, response_graph_points, AcousticParams, AcousticSim,
-    HistoryBuffer, HISTORY_CAP,
+    acoustic_grid_params_rect, estimate_rt60, octave_rt60, response_graph_points,
+    smooth_third_octave, AcousticParams, AcousticSim, BandRt60, HistoryBuffer, HISTORY_CAP,
 };
 use crate::cpu::{CpuAcousticSim, CpuFluidSim, CpuWaveSim};
+use crate::export::{response_csv, waveform_csv, write_png, write_wav, AnalysisMeta};
 use crate::fluid::{FluidParams, FluidSim};
+use crate::project::{encode_obstacles, ProjectFile};
 use crate::wave::{WaveParams, WaveSim};
 
 pub const PANEL_WIDTH_POINTS: f32 = 280.0;
@@ -52,6 +54,17 @@ enum Brush {
     Obstacle,
     Erase,
     Probe,
+}
+
+/// Shape used by the wall (Obstacle / Erase) brushes (v0.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WallTool {
+    /// Freehand disc stamps (v0.3 behaviour).
+    Point,
+    /// Straight line: stamps along the drag segment.
+    Line,
+    /// Rectangle outline: committed on mouse release.
+    Rect,
 }
 
 #[repr(C)]
@@ -129,6 +142,7 @@ struct App {
 
     // Acoustic controls + state (v0.3 Part B)
     room_width_m: f32,
+    room_height_m: f32,
     absorption: f32,
     acoustic_source: AcousticSource,
     sine_freq_hz: f32,
@@ -142,6 +156,23 @@ struct App {
     freq_points: Vec<(f32, f32)>,
     rt60_result: Option<f32>,
     analysis_done: bool,
+
+    // Practical-use state (v0.4): wall tools, project files, exports.
+    wall_tool: WallTool,
+    /// Grid position where a wall drag started (Line/Rect tools).
+    drag_start: Option<(f32, f32)>,
+    /// Last grid position seen during the current wall drag.
+    drag_last: Option<(f32, f32)>,
+    /// One-line status shown under the header (save/load/export results).
+    status_msg: String,
+    /// Listener signal captured by the last analysis (for exports).
+    analysis_signal: Vec<f32>,
+    /// Per-octave-band RT60 from the last analysis.
+    octave_bands: Vec<BandRt60>,
+    /// Stored A/B reference response curve (raw graph points).
+    reference_points: Option<Vec<(f32, f32)>>,
+    /// 1/3-octave smoothing toggle for the response graph.
+    smoothing_on: bool,
 
     mouse_pos: (f64, f64),
     mouse_down: bool,
@@ -569,6 +600,7 @@ impl App {
             vorticity_on: false,
             vorticity_strength: 2.0,
             room_width_m: 5.0,
+            room_height_m: 5.0,
             absorption: 0.2,
             acoustic_source: AcousticSource::Pulse,
             sine_freq_hz: 440.0,
@@ -582,6 +614,14 @@ impl App {
             freq_points: Vec::new(),
             rt60_result: None,
             analysis_done: false,
+            wall_tool: WallTool::Point,
+            drag_start: None,
+            drag_last: None,
+            status_msg: String::new(),
+            analysis_signal: Vec::new(),
+            octave_bands: Vec::new(),
+            reference_points: None,
+            smoothing_on: true,
             mouse_pos: (0.0, 0.0),
             mouse_down: false,
             prev_grid_pos: None,
@@ -674,6 +714,8 @@ impl App {
     }
 
     /// Clear all acoustic run state (history, clocks, analysis).
+    /// The stored A/B reference curve is kept on purpose: comparing a
+    /// new run against it is the point of the feature.
     fn reset_acoustic_state(&mut self) {
         self.acoustic_history.clear();
         self.acoustic_steps = 0;
@@ -683,11 +725,13 @@ impl App {
         self.freq_points.clear();
         self.rt60_result = None;
         self.analysis_done = false;
+        self.analysis_signal.clear();
+        self.octave_bands.clear();
     }
 
     /// Physical grid parameters for the current acoustic settings.
     fn acoustic_grid(&self) -> crate::acoustic::AcousticGrid {
-        acoustic_grid_params(self.room_width_m, self.grid)
+        acoustic_grid_params_rect(self.room_width_m, self.room_height_m, self.grid)
     }
 
     /// "周波数応答を計算" action: gather the recorded listener signal
@@ -709,15 +753,366 @@ impl App {
             "acoustic analysis: {} samples at {fs:.1} Hz (gpu_history={gpu_history})",
             signal.len()
         ));
+        self.analysis_signal = signal.clone();
         if signal.len() < 64 {
             self.freq_points.clear();
             self.rt60_result = None;
+            self.octave_bands.clear();
             self.analysis_done = true;
             return;
         }
         self.freq_points = response_graph_points(&signal, fs, 20.0, ag.f_max_hz, 240);
         self.rt60_result = estimate_rt60(&signal, fs);
+        self.octave_bands = octave_rt60(&signal, fs, ag.f_max_hz);
         self.analysis_done = true;
+    }
+
+    /// Response curve as currently displayed (1/3-octave smoothing
+    /// applied when the toggle is on). Used by the graph and the CSV
+    /// export so both always agree.
+    fn display_points(&self, raw: &[(f32, f32)]) -> Vec<(f32, f32)> {
+        if self.smoothing_on {
+            smooth_third_octave(raw)
+        } else {
+            raw.to_vec()
+        }
+    }
+
+    fn export_meta(&self) -> AnalysisMeta {
+        let ag = self.acoustic_grid();
+        AnalysisMeta {
+            room_width_m: self.room_width_m,
+            room_height_m: self.room_height_m,
+            grid: self.grid,
+            dx_m: ag.dx_m,
+            dy_m: ag.dy_m,
+            dt_s: ag.dt_s,
+            f_max_hz: ag.f_max_hz,
+            absorption: self.absorption,
+            source_cell: self.source_pos,
+            listener_cell: self.probe_pos,
+        }
+    }
+
+    // --------------------------------------------------------------
+    // Project save / load (v0.4)
+    // --------------------------------------------------------------
+
+    fn current_project(&self) -> ProjectFile {
+        ProjectFile {
+            version: crate::project::PROJECT_VERSION,
+            module: match self.module {
+                Module::Wave => "wave",
+                Module::Fluid => "fluid",
+                Module::Acoustic => "acoustic",
+            }
+            .to_string(),
+            grid: self.grid,
+            backend: match self.mode {
+                ComputeMode::Auto => "auto",
+                ComputeMode::Gpu => "gpu",
+                ComputeMode::Cpu => "cpu",
+            }
+            .to_string(),
+            quality: crate::project::QualityState {
+                fluid_jacobi: self.fluid_jacobi,
+                fluid_substeps: self.fluid_substeps,
+                wave_substeps: self.wave_substeps,
+                vorticity_on: self.vorticity_on,
+                vorticity_strength: self.vorticity_strength,
+            },
+            wave: crate::project::WaveState {
+                damping: self.wave_damping,
+                speed: self.wave_speed,
+                oscillator: self.oscillator,
+                osc_freq: self.osc_freq,
+                source_pos: [self.source_pos.0, self.source_pos.1],
+                brush_radius: self.brush_radius,
+            },
+            fluid: crate::project::FluidState {
+                dye_dissipation: self.dye_dissipation,
+                vel_dissipation: self.vel_dissipation,
+                splat_radius: self.splat_radius,
+            },
+            acoustic: crate::project::AcousticState {
+                room_width_m: self.room_width_m,
+                room_height_m: self.room_height_m,
+                absorption: self.absorption,
+                source_mode: match self.acoustic_source {
+                    AcousticSource::Pulse => "pulse",
+                    AcousticSource::Sine => "sine",
+                }
+                .to_string(),
+                sine_freq_hz: self.sine_freq_hz,
+                step_budget: self.step_budget,
+                source_pos: [self.source_pos.0, self.source_pos.1],
+                listener_pos: [self.probe_pos.0, self.probe_pos.1],
+            },
+            obstacles_b64: encode_obstacles(&self.obstacles),
+        }
+    }
+
+    fn apply_project(&mut self, p: &ProjectFile) {
+        // Grid first: rebuild_grid resets obstacles and positions, so
+        // everything else is applied after it.
+        if p.grid != self.grid && [128u32, 256, 512, 1024].contains(&p.grid) {
+            self.rebuild_grid(p.grid);
+        }
+        self.module = match p.module.as_str() {
+            "fluid" => Module::Fluid,
+            "acoustic" => Module::Acoustic,
+            _ => Module::Wave,
+        };
+        self.fluid_jacobi = p.quality.fluid_jacobi;
+        self.fluid_substeps = p.quality.fluid_substeps;
+        self.wave_substeps = p.quality.wave_substeps;
+        self.vorticity_on = p.quality.vorticity_on;
+        self.vorticity_strength = p.quality.vorticity_strength;
+        self.wave_damping = p.wave.damping;
+        self.wave_speed = p.wave.speed;
+        self.oscillator = p.wave.oscillator;
+        self.osc_freq = p.wave.osc_freq;
+        self.brush_radius = p.wave.brush_radius;
+        self.dye_dissipation = p.fluid.dye_dissipation;
+        self.vel_dissipation = p.fluid.vel_dissipation;
+        self.splat_radius = p.fluid.splat_radius;
+        self.room_width_m = p.acoustic.room_width_m;
+        self.room_height_m = p.acoustic.room_height_m;
+        self.absorption = p.acoustic.absorption;
+        self.acoustic_source = if p.acoustic.source_mode == "sine" {
+            AcousticSource::Sine
+        } else {
+            AcousticSource::Pulse
+        };
+        self.sine_freq_hz = p.acoustic.sine_freq_hz;
+        self.step_budget = p.acoustic.step_budget;
+        // Positions: the app shares one source position; the acoustic
+        // state's copy wins when the acoustic module is active.
+        self.source_pos = if self.module == Module::Acoustic {
+            (p.acoustic.source_pos[0], p.acoustic.source_pos[1])
+        } else {
+            (p.wave.source_pos[0], p.wave.source_pos[1])
+        };
+        self.probe_pos = (
+            p.acoustic.listener_pos[0].min(self.grid - 1),
+            p.acoustic.listener_pos[1].min(self.grid - 1),
+        );
+        self.obstacles = p.obstacles();
+        self.obstacles_dirty = true;
+        let mode = match p.backend.as_str() {
+            "gpu" => ComputeMode::Gpu,
+            "cpu" => ComputeMode::Cpu,
+            _ => ComputeMode::Auto,
+        };
+        if mode != self.mode {
+            self.apply_mode(mode);
+        }
+        self.reset_requested = true;
+        self.status_msg = "プロジェクトを読み込みました".to_string();
+        crate::log::log(&format!(
+            "project loaded: module={} grid={} backend={}",
+            p.module, p.grid, p.backend
+        ));
+    }
+
+    fn save_project_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("プロジェクト JSON", &["json"])
+            .set_file_name("project.json")
+            .save_file()
+        else {
+            return;
+        };
+        match self.current_project().to_json() {
+            Ok(json) => match std::fs::write(&path, json) {
+                Ok(()) => {
+                    self.status_msg = format!("保存しました: {}", path.display());
+                    crate::log::log(&format!("project saved: {}", path.display()));
+                }
+                Err(e) => self.status_msg = format!("保存に失敗しました: {e}"),
+            },
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn load_project_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("プロジェクト JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match ProjectFile::from_json(&text) {
+                Ok(p) => self.apply_project(&p),
+                Err(e) => self.status_msg = e,
+            },
+            Err(e) => self.status_msg = format!("ファイルを開けません: {e}"),
+        }
+    }
+
+    // --------------------------------------------------------------
+    // Exports (v0.4)
+    // --------------------------------------------------------------
+
+    fn export_response_csv_dialog(&mut self) {
+        if self.freq_points.is_empty() {
+            self.status_msg = "先に「周波数応答を計算」を実行してください".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name("frequency_response.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let points = self.display_points(&self.freq_points);
+        let reference = self
+            .reference_points
+            .as_deref()
+            .map(|r| self.display_points(r));
+        let csv = response_csv(
+            &self.export_meta(),
+            &points,
+            reference.as_deref(),
+            &self.octave_bands,
+            self.rt60_result,
+        );
+        match std::fs::write(&path, csv) {
+            Ok(()) => self.status_msg = format!("応答CSVを書き出しました: {}", path.display()),
+            Err(e) => self.status_msg = format!("書き出しに失敗しました: {e}"),
+        }
+    }
+
+    fn export_waveform_wav_dialog(&mut self) {
+        if self.analysis_signal.is_empty() {
+            self.status_msg = "書き出す波形がありません（先に解析を実行してください）".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("WAV", &["wav"])
+            .set_file_name("listener.wav")
+            .save_file()
+        else {
+            return;
+        };
+        let fs = self.acoustic_grid().sample_rate_hz;
+        match write_wav(&path, &self.analysis_signal, fs) {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "波形WAVを書き出しました ({} サンプル, {:.0} Hz): {}",
+                    self.analysis_signal.len(),
+                    fs,
+                    path.display()
+                )
+            }
+            Err(e) => self.status_msg = e,
+        }
+    }
+
+    fn export_waveform_csv_dialog(&mut self) {
+        if self.analysis_signal.is_empty() {
+            self.status_msg = "書き出す波形がありません（先に解析を実行してください）".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name("listener_waveform.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let csv = waveform_csv(&self.analysis_signal, self.acoustic_grid().dt_s);
+        match std::fs::write(&path, csv) {
+            Ok(()) => self.status_msg = format!("波形CSVを書き出しました: {}", path.display()),
+            Err(e) => self.status_msg = format!("書き出しに失敗しました: {e}"),
+        }
+    }
+
+    /// Save the current sim display as PNG. Route: read back the
+    /// display texture (the exact RGBA image the shaders / CPU upload
+    /// produced for the screen) into a staging buffer and encode it.
+    fn save_png_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG 画像", &["png"])
+            .set_file_name("sim.png")
+            .save_file()
+        else {
+            return;
+        };
+        match self.capture_display_rgba() {
+            Some(rgba) => match write_png(&path, &rgba, self.grid, self.grid) {
+                Ok(()) => self.status_msg = format!("PNGを保存しました: {}", path.display()),
+                Err(e) => self.status_msg = e,
+            },
+            None => self.status_msg = "PNG保存に失敗しました（表示バッファを取得できません）".to_string(),
+        }
+    }
+
+    /// Copy the display texture into a CPU RGBA buffer (padding of the
+    /// wgpu row pitch stripped). Blocks on the map; user-triggered only.
+    fn capture_display_rgba(&self) -> Option<Vec<u8>> {
+        let g = self.grid;
+        let row_bytes = g * 4;
+        // wgpu requires bytes_per_row to be a multiple of 256.
+        let padded_row = row_bytes.div_ceil(256) * 256;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("png staging"),
+            size: (padded_row * g) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("png readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &self.display_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &staging,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(g),
+                },
+            },
+            wgpu::Extent3d {
+                width: g,
+                height: g,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        if rx.recv().map(|r| r.is_err()).unwrap_or(true) {
+            return None;
+        }
+        let rgba = {
+            let data = staging.slice(..).get_mapped_range();
+            if padded_row == row_bytes {
+                data.to_vec()
+            } else {
+                let mut out = Vec::with_capacity((row_bytes * g) as usize);
+                for y in 0..g as usize {
+                    let start = y * padded_row as usize;
+                    out.extend_from_slice(&data[start..start + row_bytes as usize]);
+                }
+                out
+            }
+        };
+        staging.unmap();
+        Some(rgba)
     }
 
     /// Backend a given mode resolves to on this machine.
@@ -861,6 +1256,32 @@ impl App {
         self.obstacles_dirty = true;
     }
 
+    /// Stamp brush discs along the segment (x0,y0)->(x1,y1) (Line tool).
+    fn rasterise_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, value: f32) {
+        let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+        let step = (self.brush_radius * 0.5).max(0.5);
+        let steps = (dist / step).ceil() as u32;
+        for i in 0..=steps {
+            let t = if steps == 0 {
+                0.0
+            } else {
+                i as f32 / steps as f32
+            };
+            self.rasterise_obstacle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, value);
+        }
+    }
+
+    /// Stamp the outline (frame) of the axis-aligned rectangle between
+    /// two drag corners (Rect tool).
+    fn rasterise_rect_outline(&mut self, a: (f32, f32), b: (f32, f32), value: f32) {
+        let (x0, y0) = a;
+        let (x1, y1) = b;
+        self.rasterise_segment(x0, y0, x1, y0, value);
+        self.rasterise_segment(x1, y0, x1, y1, value);
+        self.rasterise_segment(x1, y1, x0, y1, value);
+        self.rasterise_segment(x0, y1, x0, y0, value);
+    }
+
     fn poll_probe(&mut self) {
         if let Some(rx) = &self.probe_pending {
             if rx.try_recv().is_ok() {
@@ -903,11 +1324,48 @@ impl App {
                 self.pulse_pending = true;
             }
         }
+        // Wall-tool drag bookkeeping (v0.4): remember where a wall drag
+        // started and where it currently is, for Line / Rect shapes.
+        let wall_value = match self.brush {
+            Brush::Obstacle => Some(1.0),
+            Brush::Erase => Some(0.0),
+            _ => None,
+        };
+        if self.mouse_down && !self.prev_mouse_down {
+            if wall_value.is_some() {
+                self.drag_start = grid_pos;
+                self.drag_last = grid_pos;
+            }
+        }
+        if !self.mouse_down && self.prev_mouse_down {
+            // Release edge: the Rect tool commits its outline now.
+            if self.wall_tool == WallTool::Rect {
+                if let (Some(v), Some(a), Some(b)) =
+                    (wall_value, self.drag_start, self.drag_last)
+                {
+                    self.rasterise_rect_outline(a, b, v);
+                }
+            }
+            self.drag_start = None;
+            self.drag_last = None;
+        }
         if self.mouse_down {
             if let Some((gx, gy)) = grid_pos {
                 match self.brush {
-                    Brush::Obstacle => self.rasterise_obstacle(gx, gy, 1.0),
-                    Brush::Erase => self.rasterise_obstacle(gx, gy, 0.0),
+                    Brush::Obstacle | Brush::Erase => {
+                        let v = wall_value.unwrap_or(1.0);
+                        match self.wall_tool {
+                            WallTool::Point => self.rasterise_obstacle(gx, gy, v),
+                            WallTool::Line => {
+                                let (px, py) = self.prev_grid_pos.unwrap_or((gx, gy));
+                                self.rasterise_segment(px, py, gx, gy, v);
+                            }
+                            WallTool::Rect => {
+                                // Committed on release; just track the corner.
+                            }
+                        }
+                        self.drag_last = Some((gx, gy));
+                    }
                     Brush::Probe => {
                         self.probe_pos = (gx as u32, gy as u32);
                     }
@@ -921,11 +1379,21 @@ impl App {
         // ---- egui UI ----
         let module_before = self.module;
         let room_width_before = self.room_width_m;
+        let room_height_before = self.room_height_m;
         let raw_input = self.egui_state.take_egui_input(window);
         let mut new_grid: Option<u32> = None;
         let mut new_mode: Option<ComputeMode> = None;
         let mut analyse_requested = false;
         let mut fire_pulse = false;
+        // v0.4 dialog actions (executed after the egui pass).
+        let mut save_project_req = false;
+        let mut load_project_req = false;
+        let mut save_png_req = false;
+        let mut export_csv_req = false;
+        let mut export_wav_req = false;
+        let mut export_wavecsv_req = false;
+        let mut store_ref_req = false;
+        let mut clear_ref_req = false;
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run(raw_input, |ctx| {
             egui::SidePanel::left("controls")
@@ -953,6 +1421,20 @@ impl App {
                             egui::Color32::RED,
                             "GPUは使えませんが、CPUモードは利用できます",
                         );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").on_hover_text("プロジェクトをJSONで保存").clicked() {
+                            save_project_req = true;
+                        }
+                        if ui.button("開く").on_hover_text("プロジェクトJSONを読み込む").clicked() {
+                            load_project_req = true;
+                        }
+                        if ui.button("画面をPNG保存").clicked() {
+                            save_png_req = true;
+                        }
+                    });
+                    if !self.status_msg.is_empty() {
+                        ui.label(&self.status_msg);
                     }
                     ui.horizontal(|ui| {
                         let mut m = self.mode;
@@ -1037,6 +1519,15 @@ impl App {
                         ui.selectable_value(&mut self.brush, Brush::Erase, "壁消去");
                         ui.selectable_value(&mut self.brush, Brush::Probe, "プローブ");
                     });
+                    if matches!(self.brush, Brush::Obstacle | Brush::Erase) {
+                        ui.horizontal(|ui| {
+                            ui.label("壁ツール");
+                            ui.selectable_value(&mut self.wall_tool, WallTool::Point, "点");
+                            ui.selectable_value(&mut self.wall_tool, WallTool::Line, "直線");
+                            ui.selectable_value(&mut self.wall_tool, WallTool::Rect, "矩形")
+                                .on_hover_text("ドラッグして離すと枠を描きます");
+                        });
+                    }
                     ui.add(egui::Slider::new(&mut self.brush_radius, 1.0..=24.0).text("ブラシ半径"));
 
                     ui.separator();
@@ -1111,10 +1602,15 @@ impl App {
                             ui.label("ドラッグで煙と力を注入します");
                         }
                         Module::Acoustic => {
-                            let ag = acoustic_grid_params(self.room_width_m, self.grid);
+                            let ag = acoustic_grid_params_rect(self.room_width_m, self.room_height_m, self.grid);
                             ui.label("Acoustic パラメータ (FDTD)");
-                            ui.add(egui::Slider::new(&mut self.room_width_m, 2.0..=20.0).text("部屋の幅 m (正方形)"));
-                            ui.label(format!("dx: {:.2} mm / dt: {:.1} µs", ag.dx_m * 1000.0, ag.dt_s * 1e6));
+                            ui.add(egui::Slider::new(&mut self.room_width_m, 2.0..=30.0).text("部屋の幅 m"));
+                            ui.add(egui::Slider::new(&mut self.room_height_m, 2.0..=30.0).text("部屋の高さ m"));
+                            ui.label(format!(
+                                "部屋: {:.1} x {:.1} m / dx: {:.2} mm / dy: {:.2} mm / dt: {:.1} µs",
+                                self.room_width_m, self.room_height_m,
+                                ag.dx_m * 1000.0, ag.dy_m * 1000.0, ag.dt_s * 1e6
+                            ));
                             ui.label(format!("精度限界 f_max: {:.0} Hz (10点/波長)", ag.f_max_hz));
                             ui.add(egui::Slider::new(&mut self.absorption, 0.0..=0.9).text("壁の吸音率"));
                             ui.horizontal(|ui| {
@@ -1156,11 +1652,55 @@ impl App {
                             }
                             if self.analysis_done {
                                 if let Some(t60) = self.rt60_result {
-                                    ui.label(format!("RT60 推定: {t60:.2} s"));
+                                    ui.label(format!("RT60 推定 (広帯域): {t60:.2} s"));
                                 } else {
-                                    ui.label("RT60: 測定不可（減衰不足）");
+                                    ui.label("RT60 (広帯域): 測定不可（減衰不足）");
+                                }
+                                // Octave-band RT60 table (v0.4).
+                                if !self.octave_bands.is_empty() {
+                                    ui.label("オクターブ帯域 RT60:");
+                                    for band in &self.octave_bands {
+                                        if !band.included {
+                                            ui.label(format!(
+                                                "  {:.0} Hz: 対象外 (f_max {:.0} Hz 未満のみ)",
+                                                band.center_hz, ag.f_max_hz
+                                            ));
+                                        } else if let Some(t) = band.rt60 {
+                                            ui.label(format!("  {:.0} Hz: {t:.2} s", band.center_hz));
+                                        } else {
+                                            ui.label(format!(
+                                                "  {:.0} Hz: 測定不可（減衰不足）",
+                                                band.center_hz
+                                            ));
+                                        }
+                                    }
                                 }
                             }
+                            ui.checkbox(&mut self.smoothing_on, "1/3オクターブ平滑化");
+                            ui.horizontal(|ui| {
+                                if ui.button("基準として保存").on_hover_text("現在の応答カーブを基準 (A/B比較) として保持").clicked() {
+                                    store_ref_req = true;
+                                }
+                                if ui.button("基準を消去").clicked() {
+                                    clear_ref_req = true;
+                                }
+                            });
+                            if self.reference_points.is_some() {
+                                ui.label("基準カーブ: 保存済み (橙色で重ね表示)");
+                            }
+                            ui.separator();
+                            ui.label("解析データを書き出し");
+                            ui.horizontal(|ui| {
+                                if ui.button("応答CSV").clicked() {
+                                    export_csv_req = true;
+                                }
+                                if ui.button("波形WAV").clicked() {
+                                    export_wav_req = true;
+                                }
+                                if ui.button("波形CSV").clicked() {
+                                    export_wavecsv_req = true;
+                                }
+                            });
                             // Frequency response graph (log-freq, dB).
                             if !self.freq_points.is_empty() {
                                 let (rect, _) = ui.allocate_exact_size(
@@ -1175,21 +1715,32 @@ impl App {
                                     [egui::pos2(rect.left(), y30), egui::pos2(rect.right(), y30)],
                                     egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
                                 );
-                                let pts: Vec<egui::Pos2> = self
-                                    .freq_points
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, (_, db))| {
-                                        let x = rect.left()
-                                            + (i as f32 / (self.freq_points.len() - 1).max(1) as f32)
-                                                * rect.width();
-                                        let y = rect.top()
-                                            + ((-db.clamp(0.0, 60.0)) / 60.0) * rect.height();
-                                        egui::pos2(x, y)
-                                    })
-                                    .collect();
+                                let to_screen = |raw: &[(f32, f32)]| -> Vec<egui::Pos2> {
+                                    let disp = if self.smoothing_on {
+                                        smooth_third_octave(raw)
+                                    } else {
+                                        raw.to_vec()
+                                    };
+                                    let n = (disp.len() - 1).max(1) as f32;
+                                    disp.iter()
+                                        .enumerate()
+                                        .map(|(i, (_, db))| {
+                                            let x = rect.left() + (i as f32 / n) * rect.width();
+                                            let y = rect.top()
+                                                + ((-db.clamp(0.0, 60.0)) / 60.0) * rect.height();
+                                            egui::pos2(x, y)
+                                        })
+                                        .collect()
+                                };
+                                // A/B reference curve first (underneath).
+                                if let Some(reference) = &self.reference_points {
+                                    painter.add(egui::Shape::line(
+                                        to_screen(reference),
+                                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 165, 0)),
+                                    ));
+                                }
                                 painter.add(egui::Shape::line(
-                                    pts,
+                                    to_screen(&self.freq_points),
                                     egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_BLUE),
                                 ));
                                 ui.label("周波数応答 (20 Hz – f_max, 0 ～ -60 dB)");
@@ -1221,7 +1772,9 @@ impl App {
         if let Some(m) = new_mode {
             self.apply_mode(m);
         }
-        if (self.room_width_m - room_width_before).abs() > f32::EPSILON {
+        if (self.room_width_m - room_width_before).abs() > f32::EPSILON
+            || (self.room_height_m - room_height_before).abs() > f32::EPSILON
+        {
             // dt changed: recorded history no longer matches the sample
             // rate, so the acoustic run starts over.
             self.reset_requested = true;
@@ -1231,6 +1784,37 @@ impl App {
         }
         if analyse_requested {
             self.run_analysis();
+        }
+        // v0.4 dialog actions.
+        if save_project_req {
+            self.save_project_dialog();
+        }
+        if load_project_req {
+            self.load_project_dialog();
+        }
+        if save_png_req {
+            self.save_png_dialog();
+        }
+        if export_csv_req {
+            self.export_response_csv_dialog();
+        }
+        if export_wav_req {
+            self.export_waveform_wav_dialog();
+        }
+        if export_wavecsv_req {
+            self.export_waveform_csv_dialog();
+        }
+        if store_ref_req {
+            if self.freq_points.is_empty() {
+                self.status_msg = "基準にする応答がありません（先に解析を実行してください）".to_string();
+            } else {
+                self.reference_points = Some(self.freq_points.clone());
+                self.status_msg = "現在の応答を基準として保存しました".to_string();
+            }
+        }
+        if clear_ref_req {
+            self.reference_points = None;
+            self.status_msg = "基準カーブを消去しました".to_string();
         }
         if self.module != module_before && self.backend == Backend::Cpu {
             // Show the newly selected module's CPU field right away.
@@ -1383,7 +1967,8 @@ impl App {
                         let mut p = AcousticParams::default();
                         p.width = self.grid;
                         p.height = self.grid;
-                        p.courant = ag.courant;
+                        p.coef_x = ag.coef_x;
+                        p.coef_y = ag.coef_y;
                         p.absorption = self.absorption;
                         p.listener_x = self.probe_pos.0;
                         p.listener_y = self.probe_pos.1;
@@ -1515,7 +2100,8 @@ impl App {
                         let mut p = AcousticParams::default();
                         p.width = self.grid;
                         p.height = self.grid;
-                        p.courant = ag.courant;
+                        p.coef_x = ag.coef_x;
+                        p.coef_y = ag.coef_y;
                         p.absorption = self.absorption;
                         p.listener_x = self.probe_pos.0;
                         p.listener_y = self.probe_pos.1;
@@ -1802,7 +2388,8 @@ fn create_display_texture(device: &wgpu::Device, grid: u32) -> wgpu::Texture {
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST,
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }

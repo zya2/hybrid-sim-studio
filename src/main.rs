@@ -3,9 +3,11 @@
 mod acoustic;
 mod app;
 mod cpu;
+mod export;
 mod log;
 mod fluid;
 mod gpu;
+mod project;
 mod wave;
 
 fn main() {

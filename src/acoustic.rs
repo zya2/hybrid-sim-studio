@@ -2,14 +2,18 @@
 //! plus CPU-side analysis (FFT frequency response, Schroeder RT60).
 //!
 //! Physics (see DESIGN.md for the full write-up):
-//! - Square room of `room_width_m` metres mapped onto an N x N grid,
-//!   so the cell size is dx = room_width / N metres.
+//! - Rectangular room of `room_width_m` x `room_height_m` metres mapped
+//!   onto an N x N grid, so the cell sizes are dx = room_width / N and
+//!   dy = room_height / N metres (v0.4; v0.3 was square-only).
 //! - Speed of sound c = 343 m/s. The time step follows the 2D CFL
-//!   condition with a 0.9 safety factor: dt = 0.9 * dx / (c * sqrt(2)),
-//!   which makes the Courant number C = c*dt/dx = 0.9/sqrt(2) < 1/sqrt(2).
+//!   condition with a 0.9 safety factor:
+//!   dt = 0.9 / (c * sqrt(1/dx^2 + 1/dy^2)), and the FDTD update uses
+//!   per-axis coefficients coef_x = (c*dt/dx)^2, coef_y = (c*dt/dy)^2.
+//!   For a square room this reduces to dt = 0.9 * dx / (c * sqrt(2)).
 //! - Accuracy limit by the 10-points-per-wavelength rule:
-//!   f_max = c / (10 * dx). Above f_max the numerical dispersion of the
-//!   grid makes results unreliable; the UI always shows f_max.
+//!   f_max = c / (10 * min(dx, dy)). Above f_max the numerical
+//!   dispersion of the grid makes results unreliable; the UI always
+//!   shows f_max.
 //! - Because dt is tens of microseconds, this module is
 //!   compute-then-analyse: each rendered frame advances a budget of
 //!   whole FDTD steps, and the listener pressure is recorded at every
@@ -41,30 +45,57 @@ pub const HISTORY_CAP: usize = 200_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AcousticGrid {
-    /// Cell size in metres.
+    /// Cell size along x in metres (= room width / grid).
     pub dx_m: f32,
+    /// Cell size along y in metres (= room height / grid).
+    pub dy_m: f32,
     /// Time step in seconds (CFL).
     pub dt_s: f32,
-    /// Courant number C = c*dt/dx (= CFL_SAFETY/sqrt(2) ≈ 0.636).
+    /// Courant number along x, C_x = c*dt/dx. For a square room this
+    /// equals CFL_SAFETY/sqrt(2) ≈ 0.636.
     pub courant: f32,
-    /// Highest trustworthy frequency in Hz (10 points per wavelength).
+    /// Per-axis FDTD coefficient (c*dt/dx)^2 used by the update.
+    pub coef_x: f32,
+    /// Per-axis FDTD coefficient (c*dt/dy)^2 used by the update.
+    pub coef_y: f32,
+    /// Highest trustworthy frequency in Hz (10 points per wavelength,
+    /// using the smaller of dx/dy).
     pub f_max_hz: f32,
     /// Sample rate of the recorded listener signal (= 1/dt) in Hz.
     pub sample_rate_hz: f32,
 }
 
-pub fn acoustic_grid_params(room_width_m: f32, grid: u32) -> AcousticGrid {
+/// Physical parameters for a rectangular room (v0.4).
+///
+/// dt = CFL_SAFETY / (c * sqrt(1/dx^2 + 1/dy^2)) is the largest step
+/// satisfying the 2D CFL condition for the anisotropic grid, times the
+/// safety factor. Stability requires coef_x + coef_y <= 1, which this
+/// dt guarantees (coef_x + coef_y = CFL_SAFETY^2 = 0.81).
+pub fn acoustic_grid_params_rect(room_width_m: f32, room_height_m: f32, grid: u32) -> AcousticGrid {
     let dx_m = room_width_m / grid as f32;
-    let dt_s = CFL_SAFETY * dx_m / (SPEED_OF_SOUND * std::f32::consts::SQRT_2);
-    let courant = SPEED_OF_SOUND * dt_s / dx_m;
-    let f_max_hz = SPEED_OF_SOUND / (10.0 * dx_m);
+    let dy_m = room_height_m / grid as f32;
+    let inv = (1.0 / (dx_m * dx_m) + 1.0 / (dy_m * dy_m)).sqrt();
+    let dt_s = CFL_SAFETY / (SPEED_OF_SOUND * inv);
+    let cx = SPEED_OF_SOUND * dt_s / dx_m;
+    let cy = SPEED_OF_SOUND * dt_s / dy_m;
+    let f_max_hz = SPEED_OF_SOUND / (10.0 * dx_m.min(dy_m));
     AcousticGrid {
         dx_m,
+        dy_m,
         dt_s,
-        courant,
+        courant: cx,
+        coef_x: cx * cx,
+        coef_y: cy * cy,
         f_max_hz,
         sample_rate_hz: 1.0 / dt_s,
     }
+}
+
+/// Square-room convenience wrapper (v0.3 behaviour). Kept for the
+/// unit tests and external callers; the app uses the rect version.
+#[allow(dead_code)]
+pub fn acoustic_grid_params(room_width_m: f32, grid: u32) -> AcousticGrid {
+    acoustic_grid_params_rect(room_width_m, room_width_m, grid)
 }
 
 // ------------------------------------------------------------------
@@ -261,6 +292,118 @@ pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
 }
 
 // ------------------------------------------------------------------
+// Octave-band RT60 (v0.4) + 1/3-octave smoothing
+// ------------------------------------------------------------------
+
+/// Standard octave-band centre frequencies used for room-acoustics
+/// reporting (Hz).
+pub const OCTAVE_BANDS_HZ: [f32; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+
+/// One octave band's RT60 result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandRt60 {
+    /// Band centre frequency in Hz.
+    pub center_hz: f32,
+    /// Estimated RT60 in seconds; None = decay insufficient
+    /// ("測定不可（減衰不足）").
+    pub rt60: Option<f32>,
+    /// False when the band centre is at/above f_max: the grid cannot
+    /// represent this band, so it is excluded from the analysis.
+    pub included: bool,
+}
+
+/// Zero-phase band-pass filter in the frequency domain: FFT the
+/// signal (zero-padded to a power of two), zero every bin outside
+/// [f_lo, f_hi], inverse FFT, keep the real part. Because the mask is
+/// real and symmetric, the filter has exactly zero phase distortion,
+/// which is what an energy-decay (Schroeder) analysis wants.
+pub fn bandpass_filter(signal: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -> Vec<f32> {
+    let n_in = signal.len();
+    if n_in < 16 || sample_rate <= 0.0 {
+        return vec![0.0; n_in];
+    }
+    let n = n_in.next_power_of_two();
+    let mut buffer: Vec<Complex<f32>> = signal
+        .iter()
+        .map(|&v| Complex::new(v, 0.0))
+        .chain(std::iter::repeat(Complex::new(0.0, 0.0)))
+        .take(n)
+        .collect();
+    let mut planner = FftPlanner::<f32>::new();
+    planner.plan_fft_forward(n).process(&mut buffer);
+    for (k, bin) in buffer.iter_mut().enumerate() {
+        // Frequency of bin k, folding the negative frequencies.
+        let f = if k <= n / 2 {
+            k as f32 * sample_rate / n as f32
+        } else {
+            (n - k) as f32 * sample_rate / n as f32
+        };
+        if f < f_lo || f > f_hi {
+            *bin = Complex::new(0.0, 0.0);
+        }
+    }
+    planner.plan_fft_inverse(n).process(&mut buffer);
+    let scale = 1.0 / n as f32;
+    buffer[..n_in].iter().map(|c| c.re * scale).collect()
+}
+
+/// RT60 per octave band: FFT-domain band-pass (edges at fc/sqrt(2) and
+/// fc*sqrt(2)) followed by the same Schroeder -5/-35 dB extrapolation
+/// as the broadband estimate. Bands whose centre is at or above
+/// `f_max_hz` are marked `included: false` and not analysed.
+pub fn octave_rt60(ir: &[f32], sample_rate: f32, f_max_hz: f32) -> Vec<BandRt60> {
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    OCTAVE_BANDS_HZ
+        .iter()
+        .map(|&fc| {
+            if fc >= f_max_hz {
+                return BandRt60 {
+                    center_hz: fc,
+                    rt60: None,
+                    included: false,
+                };
+            }
+            let filtered = bandpass_filter(ir, sample_rate, fc * inv_sqrt2, fc / inv_sqrt2);
+            BandRt60 {
+                center_hz: fc,
+                rt60: estimate_rt60(&filtered, sample_rate),
+                included: true,
+            }
+        })
+        .collect()
+}
+
+/// 1/3-octave smoothing of a (frequency Hz, dB) response curve: each
+/// output point is the mean dB of all input points whose frequency
+/// lies within ±1/6 octave of the point's frequency. Frequencies are
+/// assumed positive and roughly log-spaced (as produced by
+/// `response_graph_points`).
+pub fn smooth_third_octave(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let ratio = 2f32.powf(1.0 / 6.0);
+    points
+        .iter()
+        .map(|&(f, _)| {
+            let lo = f / ratio;
+            let hi = f * ratio;
+            let mut sum = 0.0f64;
+            let mut count = 0usize;
+            for &(pf, db) in points {
+                if pf >= lo && pf <= hi {
+                    sum += db as f64;
+                    count += 1;
+                }
+            }
+            let db = if count > 0 {
+                (sum / count as f64) as f32
+            } else {
+                0.0
+            };
+            (f, db)
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------
 // GPU sim (WGSL acoustic.wgsl) with on-device listener history
 // ------------------------------------------------------------------
 
@@ -269,7 +412,10 @@ pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
 pub struct AcousticParams {
     pub width: u32,
     pub height: u32,
-    pub courant: f32,
+    /// Per-axis FDTD coefficient (c*dt/dx)^2 (rectangular rooms, v0.4).
+    pub coef_x: f32,
+    /// Per-axis FDTD coefficient (c*dt/dy)^2 (rectangular rooms, v0.4).
+    pub coef_y: f32,
     pub absorption: f32,
     pub inject_x: f32,
     pub inject_y: f32,
@@ -290,7 +436,8 @@ impl Default for AcousticParams {
         Self {
             width: 0,
             height: 0,
-            courant: 0.636_396_1, // 0.9 / sqrt(2)
+            coef_x: 0.405, // (0.9 / sqrt(2))^2
+            coef_y: 0.405,
             absorption: 0.0,
             inject_x: 0.0,
             inject_y: 0.0,
@@ -550,6 +697,106 @@ mod tests {
         assert_eq!(pts.len(), 120);
         let max_db = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max);
         assert!(max_db.abs() < 0.01, "graph peak should be ~0 dB, got {max_db}");
+    }
+
+    #[test]
+    fn rectangular_cfl_for_6m_by_4m_512() {
+        let g = acoustic_grid_params_rect(6.0, 4.0, 512);
+        // dx = 6/512, dy = 4/512
+        assert!((g.dx_m - 6.0 / 512.0).abs() < 1e-7, "dx = {}", g.dx_m);
+        assert!((g.dy_m - 4.0 / 512.0).abs() < 1e-7, "dy = {}", g.dy_m);
+        assert!((g.dx_m * 1000.0 - 11.72).abs() < 0.01, "dx = {} mm", g.dx_m * 1000.0);
+        assert!((g.dy_m * 1000.0 - 7.81).abs() < 0.01, "dy = {} mm", g.dy_m * 1000.0);
+        // dt from the anisotropic CFL formula, computed independently.
+        let expected_dt = 0.9f32
+            / (343.0
+                * ((1.0 / (g.dx_m * g.dx_m) + 1.0 / (g.dy_m * g.dy_m))).sqrt());
+        assert!(
+            (g.dt_s - expected_dt).abs() / expected_dt < 0.002,
+            "dt = {} s, expected {} s",
+            g.dt_s,
+            expected_dt
+        );
+        // Stability: coef_x + coef_y = CFL_SAFETY^2 = 0.81 <= 1.
+        assert!((g.coef_x + g.coef_y - 0.81).abs() < 1e-5);
+        assert!(g.coef_x < g.coef_y, "wider cells (x) need the smaller coefficient");
+        // f_max uses min(dx, dy) = dy here.
+        let expected_fmax = 343.0 / (10.0 * g.dy_m);
+        assert!((g.f_max_hz - expected_fmax).abs() < 0.5);
+        // Square wrapper must agree with the rect function.
+        let sq = acoustic_grid_params(5.0, 512);
+        let sq_rect = acoustic_grid_params_rect(5.0, 5.0, 512);
+        assert!((sq.dt_s - sq_rect.dt_s).abs() < 1e-9);
+        assert!((sq.coef_x - sq.coef_y).abs() < 1e-7);
+    }
+
+    #[test]
+    fn octave_rt60_recovers_broadband_decay_in_bands() {
+        // Decaying white noise, broadband T60 = 0.5 s, fs = 48 kHz so
+        // that even the 4 kHz band is representable; f_max passed as
+        // the Nyquist-ish analysis limit for the test.
+        let fs = 48_000.0f32;
+        let t60 = 0.5f32;
+        let tau = t60 / (1000f32).ln();
+        let n = (fs * 1.5) as usize;
+        let mut state = 0x0BAD_F00Du32;
+        let ir: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / fs;
+                lcg_noise(&mut state) * (-t / tau).exp()
+            })
+            .collect();
+        let bands = octave_rt60(&ir, fs, 20_000.0);
+        assert_eq!(bands.len(), 6);
+        for fc in [500.0f32, 1000.0] {
+            let band = bands
+                .iter()
+                .find(|b| b.center_hz == fc)
+                .expect("band exists");
+            assert!(band.included, "{fc} Hz band must be included");
+            let est = band.rt60.expect("band RT60 must be measurable");
+            assert!(
+                (est - t60).abs() / t60 < 0.30,
+                "{fc} Hz band RT60 = {est}, expected {t60} (±30%)"
+            );
+        }
+        // Bands at/above f_max are excluded, not analysed.
+        let limited = octave_rt60(&ir, fs, 900.0);
+        let b1k = limited.iter().find(|b| b.center_hz == 1000.0).unwrap();
+        assert!(!b1k.included && b1k.rt60.is_none());
+        let b500 = limited.iter().find(|b| b.center_hz == 500.0).unwrap();
+        assert!(b500.included);
+    }
+
+    #[test]
+    fn third_octave_smoothing_flattens_spike_and_keeps_flat() {
+        // Log-spaced points 20 Hz..20 kHz, flat at -10 dB except one
+        // single-point spike to 0 dB.
+        let mut pts: Vec<(f32, f32)> = (0..100)
+            .map(|i| {
+                let f = 20.0 * (1000f32).powf(i as f32 / 99.0);
+                (f, -10.0)
+            })
+            .collect();
+        pts[50].1 = 0.0;
+        let raw_range = pts.iter().map(|p| p.1).fold(f32::MIN, f32::max)
+            - pts.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        let sm = smooth_third_octave(&pts);
+        assert_eq!(sm.len(), pts.len());
+        let sm_range = sm.iter().map(|p| p.1).fold(f32::MIN, f32::max)
+            - sm.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(
+            sm_range < raw_range,
+            "smoothed range {sm_range} must be < raw range {raw_range}"
+        );
+        // A flat response stays flat.
+        let flat: Vec<(f32, f32)> = (0..50)
+            .map(|i| (20.0 * (100f32).powf(i as f32 / 49.0), -6.0))
+            .collect();
+        let sm_flat = smooth_third_octave(&flat);
+        for (_, db) in &sm_flat {
+            assert!((db + 6.0).abs() <= 0.1, "flat response drifted to {db} dB");
+        }
     }
 
     #[test]
