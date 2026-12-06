@@ -1,16 +1,19 @@
-// Acoustic FDTD wave shader (v0.3).
+// Acoustic FDTD wave shader (v0.3, rectangular rooms v0.4).
 // Same leapfrog wave update as wave.wgsl, but driven by physical
-// parameters: `courant` is C = c*dt/dx (shader squares it), and cells
-// adjacent to a wall (obstacle) or to the outer boundary lose energy
-// every step by the factor (1 - ABSORPTION_COEF * absorption). This is
-// a simple energy-loss boundary model, NOT a full impedance model
-// (see DESIGN.md). The listener cell value is recorded into the
-// history ring buffer at `step_index % history_cap` every step, so the
-// CPU can FFT the impulse response without per-step readback.
+// parameters: `coef_x` / `coef_y` are the per-axis coefficients
+// (c*dt/dx)^2 and (c*dt/dy)^2 for the rectangular room's anisotropic
+// grid, and cells adjacent to a wall (obstacle) or to the outer
+// boundary lose energy every step by the factor
+// (1 - ABSORPTION_COEF * absorption). This is a simple energy-loss
+// boundary model, NOT a full impedance model (see DESIGN.md). The
+// listener cell value is recorded into the history ring buffer at
+// `step_index % history_cap` every step, so the CPU can FFT the
+// impulse response without per-step readback.
 struct Params {
     width: u32,
     height: u32,
-    courant: f32,
+    coef_x: f32,
+    coef_y: f32,
     absorption: f32,
     inject_x: f32,
     inject_y: f32,
@@ -62,8 +65,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         v = 0.0;
     } else {
         let c = curr[i];
-        let lap = curr[idx(x - 1, y)] + curr[idx(x + 1, y)] + curr[idx(x, y - 1)] + curr[idx(x, y + 1)] - 4.0 * c;
-        v = 2.0 * c - prev[i] + params.courant * params.courant * lap;
+        let lap_x = curr[idx(x - 1, y)] + curr[idx(x + 1, y)] - 2.0 * c;
+        let lap_y = curr[idx(x, y - 1)] + curr[idx(x, y + 1)] - 2.0 * c;
+        v = 2.0 * c - prev[i] + params.coef_x * lap_x + params.coef_y * lap_y;
 
         if (params.inject_strength != 0.0) {
             let dx = f32(gid.x) - params.inject_x;
