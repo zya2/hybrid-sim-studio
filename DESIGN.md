@@ -81,6 +81,15 @@ CPU モードでは同じ履歴グラフを CPU 配列の直接読みで更新�
 
 既知の簡略化: 粘性は速度散逸で代用。渦度増強（vorticity confinement）なし。
 
+## egui 描画順序（v0.2.2 修正）
+
+v0.2.0/v0.2.1 は初回フレームで必ずクラッシュしていた: `egui_renderer.render()`
+の前に `update_buffers()` を呼んでおらず、egui-wgpu 内部の
+`index_buffer_slices.next().unwrap()` が None で panic した（実機ログで確定）。
+フレーム描画は必ず `update_texture` → `update_buffers` → レンダーパス内で
+`render` の順とし、`ScreenDescriptor.pixels_per_point` はテッセレーションに
+使った `full_output.pixels_per_point` と一致させること。
+
 ## 起動の防御と診断（v0.2.1〜）
 
 実機（Surface Laptop 5 / Iris Xe 内蔵 GPU のみ）で v0.2.0 が白画面で
