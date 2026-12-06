@@ -17,6 +17,8 @@ fn validate(name: &str, source: &str) {
 fn all_shaders_validate() {
     validate("wave", include_str!("../src/shaders/wave.wgsl"));
     validate("acoustic", include_str!("../src/shaders/acoustic.wgsl"));
+    validate("acoustic3d", include_str!("../src/shaders/acoustic3d.wgsl"));
+    validate("acoustic3d_slice", include_str!("../src/shaders/acoustic3d_slice.wgsl"));
     validate("display", include_str!("../src/shaders/display.wgsl"));
 
     let common = include_str!("../src/shaders/fluid_common.wgsl");
