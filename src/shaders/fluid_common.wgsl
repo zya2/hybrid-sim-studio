@@ -16,7 +16,11 @@ struct Params {
     splat_g: f32,
     splat_b: f32,
     vorticity_strength: f32,
-    _pad1: f32,
+    particle_count: u32,
+    particle_lifetime: f32,
+    particle_frame: u32,
+    particle_color_mode: u32,
+    _pad2: f32,
 };
 
 fn cell_index(x: i32, y: i32, w: u32, h: u32) -> u32 {
