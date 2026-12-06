@@ -13,7 +13,8 @@
 
 use rayon::prelude::*;
 
-use crate::fluid::{FluidParams, PRESSURE_ITERATIONS};
+use crate::acoustic::AcousticParams;
+use crate::fluid::FluidParams;
 use crate::wave::WaveParams;
 
 fn clamp_idx(x: i32, y: i32, w: u32, h: u32) -> usize {
@@ -176,6 +177,7 @@ pub struct CpuFluidSim {
     dye_next: Vec<[f32; 4]>,
     pressure: [Vec<f32>; 2],
     divergence: Vec<f32>,
+    curl: Vec<f32>,
     obstacle: Vec<f32>,
 }
 
@@ -191,6 +193,7 @@ impl CpuFluidSim {
             dye_next: vec![[0.0; 4]; n],
             pressure: [vec![0.0; n], vec![0.0; n]],
             divergence: vec![0.0; n],
+            curl: vec![0.0; n],
             obstacle: vec![0.0; n],
         }
     }
@@ -205,6 +208,7 @@ impl CpuFluidSim {
         self.pressure[0].par_iter_mut().for_each(|v| *v = 0.0);
         self.pressure[1].par_iter_mut().for_each(|v| *v = 0.0);
         self.divergence.par_iter_mut().for_each(|v| *v = 0.0);
+        self.curl.par_iter_mut().for_each(|v| *v = 0.0);
     }
 
     /// Diagnostic helper, exercised by the unit tests.
@@ -222,8 +226,9 @@ impl CpuFluidSim {
 
     /// One step, mirroring the fluid WGSL pass order in fluid.rs:
     /// splat -> advect vel -> advect dye -> divergence -> pressure
-    /// Jacobi x20 -> gradient subtraction.
-    pub fn step(&mut self, params: &FluidParams) {
+    /// Jacobi (caller-chosen even count) -> gradient subtraction ->
+    /// optional vorticity confinement.
+    pub fn step(&mut self, params: &FluidParams, pressure_iterations: u32) {
         let (w, h) = (self.width, self.height);
         let wu = w as usize;
 
@@ -320,7 +325,7 @@ impl CpuFluidSim {
 
         // 5. Pressure Jacobi (even count -> result returns to pressure[0]).
         let mut p_cur = 0usize;
-        for _ in 0..PRESSURE_ITERATIONS {
+        for _ in 0..pressure_iterations {
             let (lo, hi) = self.pressure.split_at_mut(1);
             let (pin, pout): (&Vec<f32>, &mut Vec<f32>) = if p_cur == 0 {
                 (&lo[0], &mut hi[0])
@@ -367,6 +372,57 @@ impl CpuFluidSim {
                     }
                 });
         }
+
+        // 7. Vorticity confinement (mirrors fluid_curl.wgsl +
+        // fluid_vorticity.wgsl): curl -> N = normalize(grad|curl|),
+        // force = strength * (N x curl) * dt added to velocity.
+        if params.vorticity_strength != 0.0 {
+            {
+                let vel = &self.vel;
+                self.curl
+                    .par_chunks_mut(wu)
+                    .enumerate()
+                    .for_each(|(y, row)| {
+                        let y = y as i32;
+                        for (x, out) in row.iter_mut().enumerate() {
+                            let x = x as i32;
+                            let r = vel[clamp_idx(x + 1, y, w, h)];
+                            let l = vel[clamp_idx(x - 1, y, w, h)];
+                            let t = vel[clamp_idx(x, y + 1, w, h)];
+                            let b = vel[clamp_idx(x, y - 1, w, h)];
+                            *out = 0.5 * ((r[1] - l[1]) - (t[0] - b[0]));
+                        }
+                    });
+            }
+            let curl = &self.curl;
+            let obstacle = &self.obstacle;
+            let strength = params.vorticity_strength;
+            let dt = params.dt;
+            self.vel
+                .par_chunks_mut(wu)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let y = y as i32;
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let x = x as i32;
+                        let i = clamp_idx(x, y, w, h);
+                        if obstacle[i] > 0.5 {
+                            continue;
+                        }
+                        let gx = 0.5
+                            * (curl[clamp_idx(x + 1, y, w, h)].abs()
+                                - curl[clamp_idx(x - 1, y, w, h)].abs());
+                        let gy = 0.5
+                            * (curl[clamp_idx(x, y + 1, w, h)].abs()
+                                - curl[clamp_idx(x, y - 1, w, h)].abs());
+                        let len = (gx * gx + gy * gy).sqrt().max(1e-5);
+                        let (nx, ny) = (gx / len, gy / len);
+                        let omega = curl[i];
+                        out[0] += strength * ny * omega * dt;
+                        out[1] += strength * (-nx) * omega * dt;
+                    }
+                });
+        }
     }
 
     /// Colour mapping matching fluid_display.wgsl (dye rgb, grey walls).
@@ -384,6 +440,136 @@ impl CpuFluidSim {
                     px[0] = to_byte(d[0]);
                     px[1] = to_byte(d[1]);
                     px[2] = to_byte(d[2]);
+                }
+                px[3] = 255;
+            });
+    }
+}
+
+// ---------------------------------------------------------------- Acoustic
+
+/// CPU FDTD acoustic solver mirroring src/shaders/acoustic.wgsl:
+/// leapfrog wave update with the physical Courant number, plus the
+/// simple absorption model — cells adjacent to an obstacle or to the
+/// outer boundary are multiplied by (1 - 0.5*absorption) each step.
+pub struct CpuAcousticSim {
+    pub width: u32,
+    pub height: u32,
+    curr: Vec<f32>,
+    prev: Vec<f32>,
+    next: Vec<f32>,
+    obstacle: Vec<f32>,
+}
+
+impl CpuAcousticSim {
+    pub fn new(width: u32, height: u32) -> Self {
+        let n = (width * height) as usize;
+        Self {
+            width,
+            height,
+            curr: vec![0.0; n],
+            prev: vec![0.0; n],
+            next: vec![0.0; n],
+            obstacle: vec![0.0; n],
+        }
+    }
+
+    pub fn set_obstacles(&mut self, data: &[f32]) {
+        self.obstacle.copy_from_slice(data);
+    }
+
+    pub fn clear(&mut self) {
+        for buf in [&mut self.curr, &mut self.prev, &mut self.next] {
+            buf.par_iter_mut().for_each(|v| *v = 0.0);
+        }
+    }
+
+    pub fn probe(&self, x: u32, y: u32) -> f32 {
+        let x = x.min(self.width - 1);
+        let y = y.min(self.height - 1);
+        self.curr[(y * self.width + x) as usize]
+    }
+
+    /// Total field energy (sum of squares of the current field).
+    /// Diagnostic helper, exercised by the unit tests.
+    #[allow(dead_code)]
+    pub fn energy(&self) -> f64 {
+        self.curr.iter().map(|v| (*v as f64) * (*v as f64)).sum()
+    }
+
+    pub fn step(&mut self, params: &AcousticParams) {
+        let (w, h) = (self.width, self.height);
+        let curr = &self.curr;
+        let prev = &self.prev;
+        let obstacle = &self.obstacle;
+        let c2 = params.courant * params.courant;
+        let loss = 1.0 - 0.5 * params.absorption;
+        self.next
+            .par_chunks_mut(w as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y = y as i32;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let x = x as i32;
+                    let i = clamp_idx(x, y, w, h);
+                    if obstacle[i] > 0.5 {
+                        *out = 0.0;
+                        continue;
+                    }
+                    let c = curr[i];
+                    let lap = curr[clamp_idx(x - 1, y, w, h)]
+                        + curr[clamp_idx(x + 1, y, w, h)]
+                        + curr[clamp_idx(x, y - 1, w, h)]
+                        + curr[clamp_idx(x, y + 1, w, h)]
+                        - 4.0 * c;
+                    let mut v = 2.0 * c - prev[i] + c2 * lap;
+                    if params.inject_strength != 0.0 {
+                        let dx = x as f32 - params.inject_x;
+                        let dy = y as f32 - params.inject_y;
+                        let r2 = (params.inject_radius * params.inject_radius).max(1.0);
+                        v += params.inject_strength * (-(dx * dx + dy * dy) / r2).exp();
+                    }
+                    if params.osc_value != 0.0 {
+                        let dx = x as f32 - params.osc_x;
+                        let dy = y as f32 - params.osc_y;
+                        let r2 = (params.osc_radius * params.osc_radius).max(1.0);
+                        v += params.osc_value * (-(dx * dx + dy * dy) / r2).exp();
+                    }
+                    if params.absorption > 0.0 {
+                        let boundary = x == 0
+                            || y == 0
+                            || x == w as i32 - 1
+                            || y == h as i32 - 1
+                            || obstacle[clamp_idx(x - 1, y, w, h)] > 0.5
+                            || obstacle[clamp_idx(x + 1, y, w, h)] > 0.5
+                            || obstacle[clamp_idx(x, y - 1, w, h)] > 0.5
+                            || obstacle[clamp_idx(x, y + 1, w, h)] > 0.5;
+                        if boundary {
+                            v *= loss;
+                        }
+                    }
+                    *out = v;
+                }
+            });
+        std::mem::swap(&mut self.curr, &mut self.next);
+        std::mem::swap(&mut self.prev, &mut self.next);
+    }
+
+    /// Colour mapping matching acoustic.wgsl display output.
+    pub fn render_rgba(&self, out: &mut Vec<u8>) {
+        out.resize((self.width * self.height * 4) as usize, 0);
+        out.par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(i, px)| {
+                if self.obstacle[i] > 0.5 {
+                    px[0] = to_byte(0.35);
+                    px[1] = to_byte(0.35);
+                    px[2] = to_byte(0.38);
+                } else {
+                    let v = self.curr[i];
+                    px[0] = to_byte(v * 1.6);
+                    px[1] = to_byte(v.abs() * 0.35);
+                    px[2] = to_byte(-v * 1.6);
                 }
                 px[3] = 255;
             });
@@ -462,14 +648,14 @@ mod tests {
         p.splat_dx = 0.5;
         p.splat_dy = 0.25;
         p.splat_radius = 10.0;
-        sim.step(&p);
+        sim.step(&p, 20);
         let after_splat = sim.total_dye();
         assert!(after_splat > 0.0, "splat must increase total dye");
         assert!(sim.all_finite());
 
         p.splat_active = 0.0;
         for _ in 0..10 {
-            sim.step(&p);
+            sim.step(&p, 20);
         }
         assert!(sim.all_finite(), "velocity/dye stay finite after steps");
         assert!(sim.total_dye() > 0.0, "dye persists (dissipation < 1 but > 0)");
@@ -478,5 +664,58 @@ mod tests {
         sim.render_rgba(&mut rgba);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+    }
+
+    #[test]
+    fn fluid_vorticity_keeps_values_finite() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuFluidSim::new(w, h);
+        let mut p = FluidParams::default();
+        p.width = w;
+        p.height = h;
+        p.vorticity_strength = 2.0;
+        p.splat_active = 1.0;
+        p.splat_x = 32.0;
+        p.splat_y = 32.0;
+        p.splat_dx = 0.6;
+        p.splat_dy = 0.0;
+        p.splat_radius = 10.0;
+        sim.step(&p, 40);
+        p.splat_active = 0.0;
+        for _ in 0..10 {
+            sim.step(&p, 40);
+        }
+        assert!(sim.all_finite(), "vorticity confinement must stay finite");
+        assert!(sim.total_dye() > 0.0);
+    }
+
+    #[test]
+    fn acoustic_absorption_reduces_energy() {
+        let (w, h) = (64u32, 64u32);
+        let run = |absorption: f32| -> f64 {
+            let mut sim = CpuAcousticSim::new(w, h);
+            let mut p = AcousticParams::default();
+            p.width = w;
+            p.height = h;
+            p.absorption = absorption;
+            // Single pulse at the centre on the first step.
+            p.inject_x = 32.0;
+            p.inject_y = 32.0;
+            p.inject_strength = 2.0;
+            p.inject_radius = 4.0;
+            sim.step(&p);
+            p.inject_strength = 0.0;
+            for _ in 0..400 {
+                sim.step(&p);
+            }
+            sim.energy()
+        };
+        let e_free = run(0.0);
+        let e_abs = run(0.8);
+        assert!(e_free > 0.0, "pulse must put energy into the field");
+        assert!(
+            e_abs < e_free,
+            "absorption 0.8 energy ({e_abs}) must be strictly less than absorption 0.0 ({e_free})"
+        );
     }
 }

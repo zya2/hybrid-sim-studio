@@ -7,7 +7,11 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::cpu::{CpuFluidSim, CpuWaveSim};
+use crate::acoustic::{
+    acoustic_grid_params, estimate_rt60, response_graph_points, AcousticParams, AcousticSim,
+    HistoryBuffer, HISTORY_CAP,
+};
+use crate::cpu::{CpuAcousticSim, CpuFluidSim, CpuWaveSim};
 use crate::fluid::{FluidParams, FluidSim};
 use crate::wave::{WaveParams, WaveSim};
 
@@ -17,6 +21,14 @@ pub const PANEL_WIDTH_POINTS: f32 = 280.0;
 enum Module {
     Wave,
     Fluid,
+    Acoustic,
+}
+
+/// Acoustic source mode (v0.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcousticSource {
+    Pulse,
+    Sine,
 }
 
 /// User-selected compute preference (egui panel, in-session only).
@@ -63,6 +75,7 @@ struct App {
     backend: Backend,
     cpu_wave: CpuWaveSim,
     cpu_fluid: CpuFluidSim,
+    cpu_acoustic: CpuAcousticSim,
     cpu_rgba: Vec<u8>,
 
     egui_ctx: egui::Context,
@@ -81,6 +94,7 @@ struct App {
     /// back to the CPU solver instead of killing the whole app.
     wave: Option<WaveSim>,
     fluid: Option<FluidSim>,
+    acoustic: Option<AcousticSim>,
     /// Why GPU sim creation failed, if it did. Shown in red in the panel;
     /// CPU mode remains available whenever this is set.
     gpu_error: Option<String>,
@@ -105,6 +119,29 @@ struct App {
     splat_radius: f32,
     brush_radius: f32,
     splat_hue: f32,
+
+    // Quality controls (v0.3 Part A)
+    wave_substeps: u32,
+    fluid_substeps: u32,
+    fluid_jacobi: u32,
+    vorticity_on: bool,
+    vorticity_strength: f32,
+
+    // Acoustic controls + state (v0.3 Part B)
+    room_width_m: f32,
+    absorption: f32,
+    acoustic_source: AcousticSource,
+    sine_freq_hz: f32,
+    step_budget: u32,
+    acoustic_history: HistoryBuffer,
+    acoustic_steps: u64,
+    acoustic_sim_time: f64,
+    acoustic_real_time: f64,
+    pulse_pending: bool,
+    prev_mouse_down: bool,
+    freq_points: Vec<(f32, f32)>,
+    rt60_result: Option<f32>,
+    analysis_done: bool,
 
     mouse_pos: (f64, f64),
     mouse_down: bool,
@@ -332,6 +369,7 @@ impl App {
         let display_view = display_texture.create_view(&Default::default());
         let cpu_wave = CpuWaveSim::new(grid, grid);
         let cpu_fluid = CpuFluidSim::new(grid, grid);
+        let cpu_acoustic = CpuAcousticSim::new(grid, grid);
         crate::log::log("CPU sims created");
 
         // GPU sims are fault-isolated: if the initial backend is CPU
@@ -346,21 +384,25 @@ impl App {
         };
         let mut wave: Option<WaveSim> = None;
         let mut fluid: Option<FluidSim> = None;
+        let mut acoustic: Option<AcousticSim> = None;
         let mut gpu_error: Option<String> = None;
         if backend == Backend::Gpu {
             crate::log::log("GPU sim creation start (Wave)");
             crate::log::log("GPU sim creation start (Fluid)");
-            let (w, f, err) = create_gpu_sims(&device, grid, &display_view).await;
-            wave = w;
-            fluid = f;
-            gpu_error = err;
+            crate::log::log("GPU sim creation start (Acoustic)");
+            let sims = create_gpu_sims(&device, grid, &display_view).await;
+            wave = sims.wave;
+            fluid = sims.fluid;
+            acoustic = sims.acoustic;
+            gpu_error = sims.error;
             crate::log::log(&format!(
-                "GPU sim creation done: wave={} fluid={} error={:?}",
+                "GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
                 wave.is_some(),
                 fluid.is_some(),
+                acoustic.is_some(),
                 gpu_error
             ));
-            if wave.is_none() && fluid.is_none() && gpu_error.is_some() {
+            if wave.is_none() && fluid.is_none() && acoustic.is_none() && gpu_error.is_some() {
                 backend = Backend::Cpu;
                 crate::log::log("GPU sims unavailable; falling back to CPU backend");
             }
@@ -489,6 +531,7 @@ impl App {
             backend,
             cpu_wave,
             cpu_fluid,
+            cpu_acoustic,
             cpu_rgba: Vec::new(),
             egui_ctx,
             egui_state,
@@ -500,6 +543,7 @@ impl App {
             grid,
             wave,
             fluid,
+            acoustic,
             gpu_error,
             obstacles: vec![0.0; (grid * grid) as usize],
             obstacles_dirty: true,
@@ -519,6 +563,25 @@ impl App {
             splat_radius: 10.0,
             brush_radius: 6.0,
             splat_hue: 0.55,
+            wave_substeps: 1,
+            fluid_substeps: 1,
+            fluid_jacobi: crate::fluid::PRESSURE_ITERATIONS,
+            vorticity_on: false,
+            vorticity_strength: 2.0,
+            room_width_m: 5.0,
+            absorption: 0.2,
+            acoustic_source: AcousticSource::Pulse,
+            sine_freq_hz: 440.0,
+            step_budget: 50,
+            acoustic_history: HistoryBuffer::new(HISTORY_CAP),
+            acoustic_steps: 0,
+            acoustic_sim_time: 0.0,
+            acoustic_real_time: 0.0,
+            pulse_pending: false,
+            prev_mouse_down: false,
+            freq_points: Vec::new(),
+            rt60_result: None,
+            analysis_done: false,
             mouse_pos: (0.0, 0.0),
             mouse_down: false,
             prev_grid_pos: None,
@@ -543,19 +606,23 @@ impl App {
         // CPU mode they are created lazily on the first switch to GPU.
         self.wave = None;
         self.fluid = None;
+        self.acoustic = None;
         if self.backend == Backend::Gpu {
             crate::log::log(&format!("rebuild_grid {grid}: GPU sim creation start"));
-            let (w, f, err) = create_gpu_sims_blocking(&self.device, grid, &view);
-            self.wave = w;
-            self.fluid = f;
+            let sims = create_gpu_sims_blocking(&self.device, grid, &view);
+            self.wave = sims.wave;
+            self.fluid = sims.fluid;
+            self.acoustic = sims.acoustic;
             crate::log::log(&format!(
-                "rebuild_grid {grid}: GPU sim creation done: wave={} fluid={} error={err:?}",
+                "rebuild_grid {grid}: GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
                 self.wave.is_some(),
-                self.fluid.is_some()
+                self.fluid.is_some(),
+                self.acoustic.is_some(),
+                sims.error
             ));
-            if err.is_some() {
-                self.gpu_error = err;
-                if self.wave.is_none() && self.fluid.is_none() {
+            if sims.error.is_some() {
+                self.gpu_error = sims.error;
+                if !self.gpu_sims_any() {
                     self.backend = Backend::Cpu;
                     crate::log::log("rebuild_grid: GPU sims unavailable; falling back to CPU backend");
                 }
@@ -565,6 +632,8 @@ impl App {
         }
         self.cpu_wave = CpuWaveSim::new(grid, grid);
         self.cpu_fluid = CpuFluidSim::new(grid, grid);
+        self.cpu_acoustic = CpuAcousticSim::new(grid, grid);
+        self.reset_acoustic_state();
         self.cpu_rgba = Vec::new();
         self.obstacles = vec![0.0; (grid * grid) as usize];
         self.obstacles_dirty = true;
@@ -600,6 +669,57 @@ impl App {
         });
     }
 
+    fn gpu_sims_any(&self) -> bool {
+        self.wave.is_some() || self.fluid.is_some() || self.acoustic.is_some()
+    }
+
+    /// Clear all acoustic run state (history, clocks, analysis).
+    fn reset_acoustic_state(&mut self) {
+        self.acoustic_history.clear();
+        self.acoustic_steps = 0;
+        self.acoustic_sim_time = 0.0;
+        self.acoustic_real_time = 0.0;
+        self.pulse_pending = false;
+        self.freq_points.clear();
+        self.rt60_result = None;
+        self.analysis_done = false;
+    }
+
+    /// Physical grid parameters for the current acoustic settings.
+    fn acoustic_grid(&self) -> crate::acoustic::AcousticGrid {
+        acoustic_grid_params(self.room_width_m, self.grid)
+    }
+
+    /// "周波数応答を計算" action: gather the recorded listener signal
+    /// (CPU history, or GPU on-device history read back on demand),
+    /// then compute the FFT response graph and the Schroeder RT60.
+    fn run_analysis(&mut self) {
+        let ag = self.acoustic_grid();
+        let fs = ag.sample_rate_hz;
+        let gpu_history = self.backend == Backend::Gpu && self.acoustic.is_some();
+        let signal: Vec<f32> = if gpu_history {
+            match self.acoustic.as_ref() {
+                Some(ac) => ac.read_history(&self.device, &self.queue, self.acoustic_steps),
+                None => Vec::new(),
+            }
+        } else {
+            self.acoustic_history.ordered()
+        };
+        crate::log::log(&format!(
+            "acoustic analysis: {} samples at {fs:.1} Hz (gpu_history={gpu_history})",
+            signal.len()
+        ));
+        if signal.len() < 64 {
+            self.freq_points.clear();
+            self.rt60_result = None;
+            self.analysis_done = true;
+            return;
+        }
+        self.freq_points = response_graph_points(&signal, fs, 20.0, ag.f_max_hz, 240);
+        self.rt60_result = estimate_rt60(&signal, fs);
+        self.analysis_done = true;
+    }
+
     /// Backend a given mode resolves to on this machine.
     fn resolve_backend(&self, mode: ComputeMode) -> Backend {
         match mode {
@@ -623,25 +743,32 @@ impl App {
         // Lazy GPU sim creation: in a CPU-fallback session the GPU sims do
         // not exist yet. Create them now; on failure stay on CPU and keep
         // the error visible in the panel.
-        if backend == Backend::Gpu && (self.wave.is_none() || self.fluid.is_none()) {
+        if backend == Backend::Gpu
+            && (self.wave.is_none() || self.fluid.is_none() || self.acoustic.is_none())
+        {
             crate::log::log("apply_mode: lazy GPU sim creation start");
             let view = self.display_texture.create_view(&Default::default());
-            let (w, f, err) = create_gpu_sims_blocking(&self.device, self.grid, &view);
-            if w.is_some() {
-                self.wave = w;
+            let sims = create_gpu_sims_blocking(&self.device, self.grid, &view);
+            if sims.wave.is_some() {
+                self.wave = sims.wave;
             }
-            if f.is_some() {
-                self.fluid = f;
+            if sims.fluid.is_some() {
+                self.fluid = sims.fluid;
+            }
+            if sims.acoustic.is_some() {
+                self.acoustic = sims.acoustic;
             }
             crate::log::log(&format!(
-                "apply_mode: lazy GPU sim creation done: wave={} fluid={} error={err:?}",
+                "apply_mode: lazy GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
                 self.wave.is_some(),
-                self.fluid.is_some()
+                self.fluid.is_some(),
+                self.acoustic.is_some(),
+                sims.error
             ));
-            match err {
+            match sims.error {
                 Some(e) => {
                     self.gpu_error = Some(e);
-                    if self.wave.is_none() && self.fluid.is_none() {
+                    if !self.gpu_sims_any() {
                         backend = Backend::Cpu;
                     }
                 }
@@ -652,6 +779,8 @@ impl App {
             self.backend = backend;
             self.cpu_wave.clear();
             self.cpu_fluid.clear();
+            self.cpu_acoustic.clear();
+            self.reset_acoustic_state();
             self.reset_requested = true;
             self.probe_history.clear();
             self.probe_value = 0.0;
@@ -663,6 +792,7 @@ impl App {
         match self.module {
             Module::Wave => self.cpu_wave.render_rgba(&mut self.cpu_rgba),
             Module::Fluid => self.cpu_fluid.render_rgba(&mut self.cpu_rgba),
+            Module::Acoustic => self.cpu_acoustic.render_rgba(&mut self.cpu_rgba),
         }
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
@@ -763,6 +893,16 @@ impl App {
 
         // Mouse -> CPU obstacle bookkeeping / probe placement
         let grid_pos = self.mouse_to_grid(window);
+        // Acoustic pulse fires on the click edge (not while held).
+        if self.mouse_down && !self.prev_mouse_down {
+            if self.module == Module::Acoustic
+                && self.brush == Brush::Inject
+                && grid_pos.is_some()
+                && self.acoustic_source == AcousticSource::Pulse
+            {
+                self.pulse_pending = true;
+            }
+        }
         if self.mouse_down {
             if let Some((gx, gy)) = grid_pos {
                 match self.brush {
@@ -780,9 +920,12 @@ impl App {
 
         // ---- egui UI ----
         let module_before = self.module;
+        let room_width_before = self.room_width_m;
         let raw_input = self.egui_state.take_egui_input(window);
         let mut new_grid: Option<u32> = None;
         let mut new_mode: Option<ComputeMode> = None;
+        let mut analyse_requested = false;
+        let mut fire_pulse = false;
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run(raw_input, |ctx| {
             egui::SidePanel::left("controls")
@@ -828,6 +971,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.module, Module::Wave, "Wave 波動");
                         ui.selectable_value(&mut self.module, Module::Fluid, "Fluid 流体");
+                        ui.selectable_value(&mut self.module, Module::Acoustic, "Acoustic 音響");
                     });
                     ui.horizontal(|ui| {
                         if ui.button(if self.playing { "⏸ Pause" } else { "▶ Play" }).clicked() {
@@ -846,13 +990,44 @@ impl App {
                     egui::ComboBox::from_id_source("grid")
                         .selected_text(format!("{g} x {g}"))
                         .show_ui(ui, |ui| {
-                            for v in [128u32, 256, 512] {
-                                ui.selectable_value(&mut g, v, format!("{v} x {v}"));
+                            for v in [128u32, 256, 512, 1024] {
+                                let label = if v == 1024 {
+                                    format!("{v} x {v} (GPU推奨)")
+                                } else {
+                                    format!("{v} x {v}")
+                                };
+                                ui.selectable_value(&mut g, v, label);
                             }
                         });
                     if g != self.grid {
                         new_grid = Some(g);
                     }
+
+                    ui.label("品質プリセット");
+                    ui.horizontal(|ui| {
+                        if ui.button("Standard").clicked() {
+                            self.fluid_jacobi = 20;
+                            self.fluid_substeps = 1;
+                            self.wave_substeps = 1;
+                            self.vorticity_on = false;
+                        }
+                        if ui.button("High").clicked() {
+                            self.fluid_jacobi = 40;
+                            self.fluid_substeps = 2;
+                            self.wave_substeps = 2;
+                            self.vorticity_on = true;
+                            if self.grid < 512 {
+                                new_grid = Some(512);
+                            }
+                        }
+                        if ui.button("Ultra").clicked() {
+                            self.fluid_jacobi = 80;
+                            self.fluid_substeps = 4;
+                            self.wave_substeps = 4;
+                            self.vorticity_on = true;
+                            new_grid = Some(1024);
+                        }
+                    });
 
                     ui.separator();
                     ui.label("ブラシ");
@@ -872,6 +1047,12 @@ impl App {
                             ui.add(egui::Slider::new(&mut self.wave_speed, 0.05..=0.5).text("波速"));
                             ui.checkbox(&mut self.oscillator, "連続発振源 (音響プレビュー)");
                             ui.add(egui::Slider::new(&mut self.osc_freq, 0.1..=5.0).text("発振 Hz"));
+                            ui.horizontal(|ui| {
+                                ui.label("サブステップ");
+                                for v in [1u32, 2, 4] {
+                                    ui.selectable_value(&mut self.wave_substeps, v, v.to_string());
+                                }
+                            });
                             ui.label(format!(
                                 "プローブ ({}, {}): {:.4}",
                                 self.probe_pos.0, self.probe_pos.1, self.probe_value
@@ -911,7 +1092,108 @@ impl App {
                             ui.add(egui::Slider::new(&mut self.dye_dissipation, 0.90..=1.0).text("煙の減衰"));
                             ui.add(egui::Slider::new(&mut self.vel_dissipation, 0.90..=1.0).text("粘性 (散逸で代用)"));
                             ui.add(egui::Slider::new(&mut self.splat_radius, 2.0..=32.0).text("注入半径"));
+                            ui.horizontal(|ui| {
+                                ui.label("圧力Jacobi反復");
+                                for v in [20u32, 40, 80] {
+                                    ui.selectable_value(&mut self.fluid_jacobi, v, v.to_string());
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("サブステップ");
+                                for v in [1u32, 2, 4] {
+                                    ui.selectable_value(&mut self.fluid_substeps, v, v.to_string());
+                                }
+                            });
+                            ui.checkbox(&mut self.vorticity_on, "渦度増強 (vorticity confinement)");
+                            if self.vorticity_on {
+                                ui.add(egui::Slider::new(&mut self.vorticity_strength, 0.1..=5.0).text("渦度強さ"));
+                            }
                             ui.label("ドラッグで煙と力を注入します");
+                        }
+                        Module::Acoustic => {
+                            let ag = acoustic_grid_params(self.room_width_m, self.grid);
+                            ui.label("Acoustic パラメータ (FDTD)");
+                            ui.add(egui::Slider::new(&mut self.room_width_m, 2.0..=20.0).text("部屋の幅 m (正方形)"));
+                            ui.label(format!("dx: {:.2} mm / dt: {:.1} µs", ag.dx_m * 1000.0, ag.dt_s * 1e6));
+                            ui.label(format!("精度限界 f_max: {:.0} Hz (10点/波長)", ag.f_max_hz));
+                            ui.add(egui::Slider::new(&mut self.absorption, 0.0..=0.9).text("壁の吸音率"));
+                            ui.horizontal(|ui| {
+                                ui.label("音源");
+                                ui.selectable_value(&mut self.acoustic_source, AcousticSource::Pulse, "Pulse");
+                                ui.selectable_value(&mut self.acoustic_source, AcousticSource::Sine, "Sine");
+                            });
+                            if self.acoustic_source == AcousticSource::Sine {
+                                let f_hi = 4000.0f32.min(ag.f_max_hz);
+                                if self.sine_freq_hz > f_hi {
+                                    self.sine_freq_hz = f_hi;
+                                }
+                                ui.add(egui::Slider::new(&mut self.sine_freq_hz, 20.0..=f_hi).text("周波数 Hz"));
+                            } else if ui.button("パルス発射").clicked() {
+                                fire_pulse = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("ステップ/フレーム");
+                                for v in [10u32, 50, 200, 1000] {
+                                    ui.selectable_value(&mut self.step_budget, v, v.to_string());
+                                }
+                            });
+                            ui.label(format!(
+                                "音源 ({:.0}, {:.0}) / リスナー ({}, {})",
+                                self.source_pos.0, self.source_pos.1, self.probe_pos.0, self.probe_pos.1
+                            ));
+                            ui.label(format!("シミュレーション時間: {:.1} ms", self.acoustic_sim_time * 1000.0));
+                            if self.acoustic_real_time > 0.0 {
+                                ui.label(format!(
+                                    "実行速度: {:.2} x (sim秒/実秒)",
+                                    self.acoustic_sim_time / self.acoustic_real_time
+                                ));
+                            }
+                            let recorded_s = (self.acoustic_steps.min(HISTORY_CAP as u64) as f32) * ag.dt_s;
+                            let cap_s = HISTORY_CAP as f32 * ag.dt_s;
+                            ui.label(format!("記録: {recorded_s:.2} s / 最大 {cap_s:.2} s"));
+                            if ui.button("周波数応答を計算").clicked() {
+                                analyse_requested = true;
+                            }
+                            if self.analysis_done {
+                                if let Some(t60) = self.rt60_result {
+                                    ui.label(format!("RT60 推定: {t60:.2} s"));
+                                } else {
+                                    ui.label("RT60: 測定不可（減衰不足）");
+                                }
+                            }
+                            // Frequency response graph (log-freq, dB).
+                            if !self.freq_points.is_empty() {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(240.0, 80.0),
+                                    egui::Sense::hover(),
+                                );
+                                let painter = ui.painter_at(rect);
+                                painter.rect_filled(rect, 2.0, egui::Color32::from_gray(24));
+                                // -30 dB gridline
+                                let y30 = rect.top() + rect.height() * 0.5;
+                                painter.line_segment(
+                                    [egui::pos2(rect.left(), y30), egui::pos2(rect.right(), y30)],
+                                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(70)),
+                                );
+                                let pts: Vec<egui::Pos2> = self
+                                    .freq_points
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (_, db))| {
+                                        let x = rect.left()
+                                            + (i as f32 / (self.freq_points.len() - 1).max(1) as f32)
+                                                * rect.width();
+                                        let y = rect.top()
+                                            + ((-db.clamp(0.0, 60.0)) / 60.0) * rect.height();
+                                        egui::pos2(x, y)
+                                    })
+                                    .collect();
+                                painter.add(egui::Shape::line(
+                                    pts,
+                                    egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_BLUE),
+                                ));
+                                ui.label("周波数応答 (20 Hz – f_max, 0 ～ -60 dB)");
+                            }
                         }
                     }
 
@@ -939,6 +1221,17 @@ impl App {
         if let Some(m) = new_mode {
             self.apply_mode(m);
         }
+        if (self.room_width_m - room_width_before).abs() > f32::EPSILON {
+            // dt changed: recorded history no longer matches the sample
+            // rate, so the acoustic run starts over.
+            self.reset_requested = true;
+        }
+        if fire_pulse {
+            self.pulse_pending = true;
+        }
+        if analyse_requested {
+            self.run_analysis();
+        }
         if self.module != module_before && self.backend == Backend::Cpu {
             // Show the newly selected module's CPU field right away.
             self.upload_cpu_display();
@@ -959,8 +1252,12 @@ impl App {
             if let Some(f) = &self.fluid {
                 f.upload_obstacles(&self.queue, &self.obstacles);
             }
+            if let Some(a) = &self.acoustic {
+                a.upload_obstacles(&self.queue, &self.obstacles);
+            }
             self.cpu_wave.set_obstacles(&self.obstacles);
             self.cpu_fluid.set_obstacles(&self.obstacles);
+            self.cpu_acoustic.set_obstacles(&self.obstacles);
             self.obstacles_dirty = false;
         }
         if self.reset_requested {
@@ -970,8 +1267,13 @@ impl App {
             if let Some(f) = &self.fluid {
                 f.clear(&mut encoder);
             }
+            if let Some(a) = &self.acoustic {
+                a.clear(&mut encoder);
+            }
             self.cpu_wave.clear();
             self.cpu_fluid.clear();
+            self.cpu_acoustic.clear();
+            self.reset_acoustic_state();
             self.reset_requested = false;
             if self.backend == Backend::Cpu {
                 // Show the cleared field immediately, even while paused.
@@ -980,7 +1282,11 @@ impl App {
         }
 
         let do_step = self.playing || self.single_step;
+        let was_single_step = self.single_step;
         self.single_step = false;
+        if self.module == Module::Acoustic && self.playing {
+            self.acoustic_real_time += dt as f64;
+        }
         let mut schedule_probe = false;
         // Per-module effective GPU use: even in GPU backend, a module whose
         // GPU sim failed to create falls back to the CPU step for that module.
@@ -988,6 +1294,7 @@ impl App {
             && match self.module {
                 Module::Wave => self.wave.is_some(),
                 Module::Fluid => self.fluid.is_some(),
+                Module::Acoustic => self.acoustic.is_some(),
             };
         if do_step && !use_gpu {
             // ---- CPU solvers (Rayon) -> RGBA -> display texture ----
@@ -1019,6 +1326,9 @@ impl App {
                     p.osc_x = self.source_pos.0;
                     p.osc_y = self.source_pos.1;
                     self.cpu_wave.step(&p);
+                    for _ in 1..self.wave_substeps {
+                        self.cpu_wave.step(&p);
+                    }
                     // Probe reads the CPU array directly — no staging buffer.
                     self.probe_value = self.cpu_wave.probe(self.probe_pos.0, self.probe_pos.1);
                     if self.frame_index % 15 == 0 {
@@ -1035,6 +1345,11 @@ impl App {
                     p.dye_dissipation = self.dye_dissipation;
                     p.vel_dissipation = self.vel_dissipation;
                     p.splat_radius = self.splat_radius;
+                    p.vorticity_strength = if self.vorticity_on {
+                        self.vorticity_strength
+                    } else {
+                        0.0
+                    };
                     if self.mouse_down && self.brush == Brush::Inject {
                         if let Some((gx, gy)) = grid_pos {
                             p.splat_active = 1.0;
@@ -1051,7 +1366,51 @@ impl App {
                             p.splat_b = b;
                         }
                     }
-                    self.cpu_fluid.step(&p);
+                    self.cpu_fluid.step(&p, self.fluid_jacobi);
+                    if self.fluid_substeps > 1 {
+                        // Substeps 2+: no new splat, just advance the field.
+                        let mut p2 = p;
+                        p2.splat_active = 0.0;
+                        for _ in 1..self.fluid_substeps {
+                            self.cpu_fluid.step(&p2, self.fluid_jacobi);
+                        }
+                    }
+                }
+                Module::Acoustic => {
+                    let ag = self.acoustic_grid();
+                    let steps = if was_single_step { 1 } else { self.step_budget };
+                    for _ in 0..steps {
+                        let mut p = AcousticParams::default();
+                        p.width = self.grid;
+                        p.height = self.grid;
+                        p.courant = ag.courant;
+                        p.absorption = self.absorption;
+                        p.listener_x = self.probe_pos.0;
+                        p.listener_y = self.probe_pos.1;
+                        p.step_index = self.acoustic_steps as u32;
+                        if self.pulse_pending {
+                            p.inject_x = self.source_pos.0;
+                            p.inject_y = self.source_pos.1;
+                            p.inject_strength = 2.0;
+                            p.inject_radius = 3.0;
+                            self.pulse_pending = false;
+                        }
+                        if self.acoustic_source == AcousticSource::Sine {
+                            let phase = std::f32::consts::TAU
+                                * self.sine_freq_hz
+                                * self.acoustic_sim_time as f32;
+                            p.osc_value = phase.sin() * 0.9;
+                            p.osc_x = self.source_pos.0;
+                            p.osc_y = self.source_pos.1;
+                            p.osc_radius = 3.0;
+                        }
+                        self.cpu_acoustic.step(&p);
+                        let v = self.cpu_acoustic.probe(self.probe_pos.0, self.probe_pos.1);
+                        self.acoustic_history.push(v);
+                        self.probe_value = v;
+                        self.acoustic_steps += 1;
+                        self.acoustic_sim_time += ag.dt_s as f64;
+                    }
                 }
             }
             self.upload_cpu_display();
@@ -1086,6 +1445,9 @@ impl App {
                     // use_gpu guarantees the Wave GPU sim exists here.
                     if let Some(wave) = self.wave.as_mut() {
                         wave.step(&self.queue, &mut encoder, &p);
+                        for _ in 1..self.wave_substeps {
+                            wave.step(&self.queue, &mut encoder, &p);
+                        }
                     }
                     // Probe readback every 15 steps, one cell only.
                     if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
@@ -1109,6 +1471,11 @@ impl App {
                     p.dye_dissipation = self.dye_dissipation;
                     p.vel_dissipation = self.vel_dissipation;
                     p.splat_radius = self.splat_radius;
+                    p.vorticity_strength = if self.vorticity_on {
+                        self.vorticity_strength
+                    } else {
+                        0.0
+                    };
                     if self.mouse_down && self.brush == Brush::Inject {
                         if let Some((gx, gy)) = grid_pos {
                             p.splat_active = 1.0;
@@ -1128,7 +1495,67 @@ impl App {
                     }
                     // use_gpu guarantees the Fluid GPU sim exists here.
                     if let Some(fluid) = self.fluid.as_mut() {
-                        fluid.step(&self.queue, &mut encoder, &p);
+                        fluid.step(&self.queue, &mut encoder, &p, self.fluid_jacobi);
+                        if self.fluid_substeps > 1 {
+                            let mut p2 = p;
+                            p2.splat_active = 0.0;
+                            for _ in 1..self.fluid_substeps {
+                                fluid.step(&self.queue, &mut encoder, &p2, self.fluid_jacobi);
+                            }
+                        }
+                    }
+                }
+                Module::Acoustic => {
+                    let ag = self.acoustic_grid();
+                    let steps = if was_single_step { 1 } else { self.step_budget };
+                    // use_gpu guarantees the Acoustic GPU sim exists here.
+                    // The shader records the listener sample every step
+                    // into the on-device history ring buffer.
+                    for _ in 0..steps {
+                        let mut p = AcousticParams::default();
+                        p.width = self.grid;
+                        p.height = self.grid;
+                        p.courant = ag.courant;
+                        p.absorption = self.absorption;
+                        p.listener_x = self.probe_pos.0;
+                        p.listener_y = self.probe_pos.1;
+                        p.step_index = self.acoustic_steps as u32;
+                        if self.pulse_pending {
+                            p.inject_x = self.source_pos.0;
+                            p.inject_y = self.source_pos.1;
+                            p.inject_strength = 2.0;
+                            p.inject_radius = 3.0;
+                            self.pulse_pending = false;
+                        }
+                        if self.acoustic_source == AcousticSource::Sine {
+                            let phase = std::f32::consts::TAU
+                                * self.sine_freq_hz
+                                * self.acoustic_sim_time as f32;
+                            p.osc_value = phase.sin() * 0.9;
+                            p.osc_x = self.source_pos.0;
+                            p.osc_y = self.source_pos.1;
+                            p.osc_radius = 3.0;
+                        }
+                        if let Some(ac) = self.acoustic.as_mut() {
+                            ac.step(&self.queue, &mut encoder, &p);
+                        }
+                        self.acoustic_steps += 1;
+                        self.acoustic_sim_time += ag.dt_s as f64;
+                    }
+                    // Probe snapshot for the panel (one cell, every 15
+                    // frames — same staging machinery as Wave).
+                    if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
+                        if let Some(ac) = self.acoustic.as_ref() {
+                            let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
+                            encoder.copy_buffer_to_buffer(
+                                ac.curr_buffer(),
+                                idx * 4,
+                                &self.probe_staging,
+                                0,
+                                4,
+                            );
+                            schedule_probe = true;
+                        }
                     }
                 }
             }
@@ -1141,6 +1568,7 @@ impl App {
             let _ = &mut p;
         }
         self.prev_grid_pos = if self.mouse_down { grid_pos } else { None };
+        self.prev_mouse_down = self.mouse_down;
         let step_ms = step_start.elapsed().as_secs_f32() * 1000.0;
         self.step_ms_ema = if self.step_ms_ema == 0.0 {
             step_ms
@@ -1281,6 +1709,14 @@ fn add_candidate(
     }
 }
 
+/// The GPU sims, each fault-isolated (see create_gpu_sims).
+struct GpuSims {
+    wave: Option<WaveSim>,
+    fluid: Option<FluidSim>,
+    acoustic: Option<AcousticSim>,
+    error: Option<String>,
+}
+
 /// Create the GPU sims with validation fault isolation: each sim is built
 /// inside its own error scope; a validation error discards that sim and is
 /// returned as a message instead of poisoning the whole app. The caller
@@ -1289,7 +1725,7 @@ async fn create_gpu_sims(
     device: &wgpu::Device,
     grid: u32,
     display_view: &wgpu::TextureView,
-) -> (Option<WaveSim>, Option<FluidSim>, Option<String>) {
+) -> GpuSims {
     let mut errors: Vec<String> = Vec::new();
 
     device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1316,12 +1752,29 @@ async fn create_gpu_sims(
         None => Some(fluid),
     };
 
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let acoustic = AcousticSim::new(device, grid, grid, display_view);
+    device.poll(wgpu::Maintain::Wait);
+    let acoustic = match device.pop_error_scope().await {
+        Some(e) => {
+            crate::log::log(&format!("GPU AcousticSim creation FAILED: {e}"));
+            errors.push(format!("Acoustic: {e}"));
+            None
+        }
+        None => Some(acoustic),
+    };
+
     let error = if errors.is_empty() {
         None
     } else {
         Some(errors.join("; "))
     };
-    (wave, fluid, error)
+    GpuSims {
+        wave,
+        fluid,
+        acoustic,
+        error,
+    }
 }
 
 /// Blocking wrapper around create_gpu_sims for the (non-async) UI paths:
@@ -1331,7 +1784,7 @@ fn create_gpu_sims_blocking(
     device: &wgpu::Device,
     grid: u32,
     display_view: &wgpu::TextureView,
-) -> (Option<WaveSim>, Option<FluidSim>, Option<String>) {
+) -> GpuSims {
     pollster::block_on(create_gpu_sims(device, grid, display_view))
 }
 

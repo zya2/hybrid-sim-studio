@@ -24,7 +24,9 @@ pub struct FluidParams {
     pub splat_r: f32,
     pub splat_g: f32,
     pub splat_b: f32,
-    pub _pad0: f32,
+    /// Vorticity confinement strength (0 = off). Used by the
+    /// curl/vorticity passes (v0.3).
+    pub vorticity_strength: f32,
     pub _pad1: f32,
 }
 
@@ -45,7 +47,7 @@ impl Default for FluidParams {
             splat_r: 0.3,
             splat_g: 0.6,
             splat_b: 1.0,
-            _pad0: 0.0,
+            vorticity_strength: 0.0,
             _pad1: 0.0,
         }
     }
@@ -64,6 +66,7 @@ pub struct FluidSim {
     dye: [wgpu::Buffer; 2],
     pressure: [wgpu::Buffer; 2],
     divergence: wgpu::Buffer,
+    curl: wgpu::Buffer,
     obstacle: wgpu::Buffer,
     uniform: wgpu::Buffer,
     vel_cur: usize,
@@ -75,6 +78,8 @@ pub struct FluidSim {
     divergence_pipeline: wgpu::ComputePipeline,
     pressure_pipeline: wgpu::ComputePipeline,
     gradient_pipeline: wgpu::ComputePipeline,
+    curl_pipeline: wgpu::ComputePipeline,
+    vorticity_pipeline: wgpu::ComputePipeline,
     display_pipeline: wgpu::ComputePipeline,
 
     splat_bgs: Vec<wgpu::BindGroup>,        // index = vel_cur (= dye_cur)
@@ -83,6 +88,8 @@ pub struct FluidSim {
     divergence_bgs: Vec<wgpu::BindGroup>,   // index = vel
     pressure_bgs: Vec<wgpu::BindGroup>,     // index = pressure_in
     gradient_bgs: Vec<wgpu::BindGroup>,     // index = vel (pressure fixed 0)
+    curl_bgs: Vec<wgpu::BindGroup>,         // index = vel
+    vorticity_bgs: Vec<wgpu::BindGroup>,    // index = vel
     display_bgs: Vec<wgpu::BindGroup>,      // index = dye
 }
 
@@ -102,6 +109,7 @@ impl FluidSim {
             gpu::storage_buffer(device, "fluid pressure 1", n * 4, false),
         ];
         let divergence = gpu::storage_buffer(device, "fluid divergence", n * 4, false);
+        let curl = gpu::storage_buffer(device, "fluid curl", n * 4, false);
         let obstacle = gpu::storage_buffer(device, "fluid obstacle", n * 4, false);
         let mut params = FluidParams::default();
         params.width = width;
@@ -144,6 +152,17 @@ impl FluidSim {
         ]);
         let gradient_pipeline = gpu::compute_pipeline(device, "gradient", &shader(include_str!("shaders/fluid_gradient.wgsl")), &gradient_layout);
 
+        let curl_layout = gpu::compute_layout(device, "curl layout", &[
+            gpu::buf_entry(0, true, false), gpu::buf_entry(1, false, false), gpu::buf_entry(2, false, true),
+        ]);
+        let curl_pipeline = gpu::compute_pipeline(device, "curl", &shader(include_str!("shaders/fluid_curl.wgsl")), &curl_layout);
+
+        let vorticity_layout = gpu::compute_layout(device, "vorticity layout", &[
+            gpu::buf_entry(0, true, false), gpu::buf_entry(1, false, false),
+            gpu::buf_entry(2, true, false), gpu::buf_entry(3, false, true),
+        ]);
+        let vorticity_pipeline = gpu::compute_pipeline(device, "vorticity", &shader(include_str!("shaders/fluid_vorticity.wgsl")), &vorticity_layout);
+
         let display_layout = gpu::compute_layout(device, "fluid display layout", &[
             gpu::buf_entry(0, true, false), gpu::buf_entry(1, true, false),
             gpu::buf_entry(2, false, true), gpu::storage_tex_entry(3),
@@ -163,6 +182,8 @@ impl FluidSim {
         let mut divergence_bgs = Vec::new();
         let mut pressure_bgs = Vec::new();
         let mut gradient_bgs = Vec::new();
+        let mut curl_bgs = Vec::new();
+        let mut vorticity_bgs = Vec::new();
         let mut display_bgs = Vec::new();
         for i in 0..2 {
             let o = 1 - i;
@@ -185,6 +206,12 @@ impl FluidSim {
             gradient_bgs.push(gpu::bind_group(device, "gradient bg", &gradient_layout, &[
                 entry(0, &pressure[0]), entry(1, &vel[i]), entry(2, &obstacle), entry(3, u),
             ]));
+            curl_bgs.push(gpu::bind_group(device, "curl bg", &curl_layout, &[
+                entry(0, &vel[i]), entry(1, &curl), entry(2, u),
+            ]));
+            vorticity_bgs.push(gpu::bind_group(device, "vorticity bg", &vorticity_layout, &[
+                entry(0, &curl), entry(1, &vel[i]), entry(2, &obstacle), entry(3, u),
+            ]));
             display_bgs.push(gpu::bind_group(device, "fluid display bg", &display_layout, &[
                 entry(0, &dye[i]), entry(1, &obstacle), entry(2, u),
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(display_view) },
@@ -198,6 +225,7 @@ impl FluidSim {
             dye,
             pressure,
             divergence,
+            curl,
             obstacle,
             uniform,
             vel_cur: 0,
@@ -208,6 +236,8 @@ impl FluidSim {
             divergence_pipeline,
             pressure_pipeline,
             gradient_pipeline,
+            curl_pipeline,
+            vorticity_pipeline,
             display_pipeline,
             splat_bgs,
             advect_vel_bgs,
@@ -215,6 +245,8 @@ impl FluidSim {
             divergence_bgs,
             pressure_bgs,
             gradient_bgs,
+            curl_bgs,
+            vorticity_bgs,
             display_bgs,
         }
     }
@@ -228,9 +260,19 @@ impl FluidSim {
             encoder.clear_buffer(b, 0, None);
         }
         encoder.clear_buffer(&self.divergence, 0, None);
+        encoder.clear_buffer(&self.curl, 0, None);
     }
 
-    pub fn step(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, params: &FluidParams) {
+    /// One fluid step. `pressure_iterations` is the Jacobi iteration
+    /// count and MUST be even (20/40/80 in the UI) so the pressure
+    /// result returns to pressure[0] for the gradient pass.
+    pub fn step(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &FluidParams,
+        pressure_iterations: u32,
+    ) {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
         let (w, h) = (self.width, self.height);
 
@@ -255,13 +297,19 @@ impl FluidSim {
         gpu::dispatch(&mut pass, &self.divergence_pipeline, &self.divergence_bgs[self.vel_cur], w, h);
         // 5. Pressure Jacobi (even count -> result returns to pressure[0]).
         let mut p_cur = 0usize;
-        for _ in 0..PRESSURE_ITERATIONS {
+        for _ in 0..pressure_iterations {
             gpu::dispatch(&mut pass, &self.pressure_pipeline, &self.pressure_bgs[p_cur], w, h);
             p_cur = 1 - p_cur;
         }
         // 6. Gradient subtraction.
         gpu::dispatch(&mut pass, &self.gradient_pipeline, &self.gradient_bgs[self.vel_cur], w, h);
-        // 7. Write display texture from dye.
+        // 7. Vorticity confinement (optional, v0.3): curl, then the
+        // confinement force back into the velocity.
+        if params.vorticity_strength != 0.0 {
+            gpu::dispatch(&mut pass, &self.curl_pipeline, &self.curl_bgs[self.vel_cur], w, h);
+            gpu::dispatch(&mut pass, &self.vorticity_pipeline, &self.vorticity_bgs[self.vel_cur], w, h);
+        }
+        // 8. Write display texture from dye.
         gpu::dispatch(&mut pass, &self.display_pipeline, &self.display_bgs[self.dye_cur], w, h);
         drop(pass);
     }
