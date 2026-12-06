@@ -315,6 +315,7 @@ impl App {
 
         // egui setup
         let egui_ctx = egui::Context::default();
+        install_japanese_font(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui_ctx.viewport_id(),
@@ -1367,19 +1368,69 @@ fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
     }
 }
 
+/// Candidate system fonts with Japanese glyphs, tried in order.
+/// egui's bundled default font has no Japanese glyphs, so without this
+/// every Japanese UI string renders as tofu (□). The first file that
+/// can be read is registered as the preferred font for both the
+/// Proportional and Monospace families. No font is bundled with the
+/// exe, so the binary size is unchanged.
+const JP_FONT_CANDIDATES: &[&str] = &[
+    // Windows
+    r"C:\Windows\Fonts\msgothic.ttc",
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\meiryob.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\YuGothR.ttc",
+    r"C:\Windows\Fonts\NotoSansJP-VF.ttf",
+    // Linux
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    // macOS
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+];
+
+fn install_japanese_font(ctx: &egui::Context) {
+    for path in JP_FONT_CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        // .ttc files are loaded as their first face by ab_glyph, which
+        // is what we want for msgothic / meiryo / NotoSansCJK.
+        let mut definitions = egui::FontDefinitions::default();
+        definitions.font_data.insert(
+            "system_jp".to_owned(),
+            egui::FontData::from_owned(bytes),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            definitions
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "system_jp".to_owned());
+        }
+        ctx.set_fonts(definitions);
+        crate::log::log(&format!("Japanese font loaded: {path}"));
+        return;
+    }
+    crate::log::log("no Japanese font found, using default font");
+}
+
 pub fn run() {
     // Logging first: release builds have no console, so the log file is
     // the only place a startup panic can be diagnosed from.
     crate::log::init();
     crate::log::install_panic_hook();
     crate::log::log(&format!(
-        "startup start: Hybrid Sim Studio v0.2.1, log file: {}",
+        "startup start: Hybrid Sim Studio v{}, log file: {}",
+        env!("CARGO_PKG_VERSION"),
         crate::log::path().display()
     ));
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
     let window = Arc::new(
         winit::window::WindowBuilder::new()
-            .with_title("Hybrid Sim Studio v0.2.1")
+            .with_title(concat!("Hybrid Sim Studio v", env!("CARGO_PKG_VERSION")))
             .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 760.0))
             .build(&event_loop)
             .expect("window"),
