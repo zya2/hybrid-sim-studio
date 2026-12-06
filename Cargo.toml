@@ -1,6 +1,6 @@
 [package]
 name = "hybrid-sim-studio"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "GUI-complete CPU+GPU hybrid simulation studio (wave + fluid + acoustics) in Rust/wgpu/egui"
 license = "MIT"
