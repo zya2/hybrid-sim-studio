@@ -103,6 +103,154 @@ pub fn acoustic_grid_params(room_width_m: f32, grid: u32) -> AcousticGrid {
 }
 
 // ------------------------------------------------------------------
+// 3D physical grid parameters (v0.6)
+// ------------------------------------------------------------------
+
+/// Grid sizes offered for the 3D acoustic mode (cells per edge).
+pub const GRID3D_SIZES: [u32; 5] = [64, 96, 128, 192, 256];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AcousticGrid3d {
+    /// Cell size along x (width) in metres.
+    pub dx_m: f32,
+    /// Cell size along y (depth) in metres.
+    pub dy_m: f32,
+    /// Cell size along z (height) in metres.
+    pub dz_m: f32,
+    /// Time step in seconds (3D CFL).
+    pub dt_s: f32,
+    /// Per-axis FDTD coefficients (c*dt/d_axis)^2.
+    pub coef_x: f32,
+    pub coef_y: f32,
+    pub coef_z: f32,
+    /// Highest trustworthy frequency in Hz (10 points per wavelength
+    /// on the smallest cell edge).
+    pub f_max_hz: f32,
+    /// Sample rate of the recorded listener signal (= 1/dt) in Hz.
+    pub sample_rate_hz: f32,
+    /// Total voxel count (n^3).
+    pub cells: u64,
+}
+
+/// Physical parameters for a 3D room of width x depth x height
+/// metres on an n x n x n grid (v0.6).
+///
+/// dt = CFL_SAFETY / (c * sqrt(1/dx^2 + 1/dy^2 + 1/dz^2)) satisfies
+/// the 3D CFL condition; stability requires
+/// coef_x + coef_y + coef_z <= 1, and this dt gives exactly
+/// CFL_SAFETY^2 = 0.81.
+pub fn acoustic_grid_params_3d(
+    room_width_m: f32,
+    room_depth_m: f32,
+    room_height_m: f32,
+    n: u32,
+) -> AcousticGrid3d {
+    let dx_m = room_width_m / n as f32;
+    let dy_m = room_depth_m / n as f32;
+    let dz_m = room_height_m / n as f32;
+    let inv = (1.0 / (dx_m * dx_m) + 1.0 / (dy_m * dy_m) + 1.0 / (dz_m * dz_m)).sqrt();
+    let dt_s = CFL_SAFETY / (SPEED_OF_SOUND * inv);
+    let cx = SPEED_OF_SOUND * dt_s / dx_m;
+    let cy = SPEED_OF_SOUND * dt_s / dy_m;
+    let cz = SPEED_OF_SOUND * dt_s / dz_m;
+    let f_max_hz = SPEED_OF_SOUND / (10.0 * dx_m.min(dy_m).min(dz_m));
+    AcousticGrid3d {
+        dx_m,
+        dy_m,
+        dz_m,
+        dt_s,
+        coef_x: cx * cx,
+        coef_y: cy * cy,
+        coef_z: cz * cz,
+        f_max_hz,
+        sample_rate_hz: 1.0 / dt_s,
+        cells: (n as u64) * (n as u64) * (n as u64),
+    }
+}
+
+/// Estimated memory of the 3D sim state in MB (10^6 bytes): three
+/// f32 field buffers + one f32 boundary-filter state buffer
+/// (4 * n^3 * 4 B), the packed voxel map (n^3 B), and the listener
+/// history ring buffers. Shown in the UI so users can judge the
+/// 256^3 setting before selecting it.
+pub fn acoustic3d_memory_mb(n: u32) -> f32 {
+    let cells = (n as u64) * (n as u64) * (n as u64);
+    let bytes = cells * 4 * 4 + cells + (HISTORY_CAP as u64) * (MAX_LISTENERS as u64) * 4;
+    bytes as f32 / 1_000_000.0
+}
+
+/// Linear index of voxel (x, y, z) in an n^3 volume
+/// (x fastest, then y, then z).
+pub fn voxel_index(n: u32, x: u32, y: u32, z: u32) -> usize {
+    ((z as usize * n as usize) + y as usize) * n as usize + x as usize
+}
+
+/// Which axis-aligned plane the 3D view/editing shows (v0.6).
+/// The display texture's (u, v) axes map per plane:
+/// - Xy: u = x, v = y, slice index = z (plan view)
+/// - Xz: u = x, v = z, slice index = y (front elevation)
+/// - Yz: u = y, v = z, slice index = x (side elevation)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlicePlane {
+    Xy,
+    Xz,
+    Yz,
+}
+
+impl SlicePlane {
+    /// Shader/uniform encoding (0 = XY, 1 = XZ, 2 = YZ).
+    pub fn index(self) -> u32 {
+        match self {
+            SlicePlane::Xy => 0,
+            SlicePlane::Xz => 1,
+            SlicePlane::Yz => 2,
+        }
+    }
+
+    /// Slice coordinates (u, v) plus the out-of-plane coordinate w
+    /// -> voxel coordinates (x, y, z).
+    pub fn to_xyz(self, u: u32, v: u32, w: u32) -> (u32, u32, u32) {
+        match self {
+            SlicePlane::Xy => (u, v, w),
+            SlicePlane::Xz => (u, w, v),
+            SlicePlane::Yz => (w, u, v),
+        }
+    }
+
+    /// Voxel coordinates (x, y, z) -> slice coordinates (u, v, w).
+    pub fn from_xyz(self, x: u32, y: u32, z: u32) -> (u32, u32, u32) {
+        match self {
+            SlicePlane::Xy => (x, y, z),
+            SlicePlane::Xz => (x, z, y),
+            SlicePlane::Yz => (y, z, x),
+        }
+    }
+
+    /// Name of the out-of-plane axis (for UI labels).
+    pub fn out_axis_name(self) -> &'static str {
+        match self {
+            SlicePlane::Xy => "高さ z",
+            SlicePlane::Xz => "奥行き y",
+            SlicePlane::Yz => "幅 x",
+        }
+    }
+}
+
+/// Extract one n x n slice from an n^3 field (row-major u fastest,
+/// v rows), for the CPU display path. `index` is clamped into range.
+pub fn extract_slice(field: &[f32], n: u32, plane: SlicePlane, index: u32) -> Vec<f32> {
+    let idx = index.min(n.saturating_sub(1));
+    let mut out = vec![0.0f32; (n as usize) * (n as usize)];
+    for v in 0..n {
+        for u in 0..n {
+            let (x, y, z) = plane.to_xyz(u, v, idx);
+            out[(v as usize) * (n as usize) + u as usize] = field[voxel_index(n, x, y, z)];
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------
 // Materials with frequency-dependent absorption (v0.5)
 // ------------------------------------------------------------------
 
@@ -956,6 +1104,378 @@ impl AcousticSim {
 }
 
 // ------------------------------------------------------------------
+// GPU 3D sim (WGSL acoustic3d.wgsl) (v0.6)
+// ------------------------------------------------------------------
+
+/// Room-face material indices order used everywhere (app, project
+/// file, shaders): [x_min, x_max, y_min, y_max, z_min（床）, z_max（天井）].
+pub const FACE_NAMES: [&str; 6] = ["西壁 (x-)", "東壁 (x+)", "南壁 (y-)", "北壁 (y+)", "床 (z-)", "天井 (z+)"];
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Acoustic3dParams {
+    /// Grid edge length (nx = ny = nz = n).
+    pub n: u32,
+    pub coef_x: f32,
+    pub coef_y: f32,
+    pub coef_z: f32,
+    pub filter_k: f32,
+    pub inject_x: f32,
+    pub inject_y: f32,
+    pub inject_z: f32,
+    pub inject_strength: f32,
+    pub inject_radius: f32,
+    pub osc_value: f32,
+    pub osc_x: f32,
+    pub osc_y: f32,
+    pub osc_z: f32,
+    pub osc_radius: f32,
+    pub listener_count: u32,
+    pub step_index: u32,
+    pub history_cap: u32,
+    /// SlicePlane::index (0 = XY, 1 = XZ, 2 = YZ).
+    pub slice_plane: u32,
+    pub slice_index: u32,
+    /// Face material ids [x-, x+, y-, y+, z-, z+] + 2 pad words
+    /// (two vec4s in WGSL).
+    pub face_materials: [u32; 8],
+    /// Listener (x, y, z, pad) vec4s, MAX_LISTENERS entries.
+    pub listeners: [u32; MAX_LISTENERS * 4],
+}
+
+impl Default for Acoustic3dParams {
+    fn default() -> Self {
+        Self {
+            n: 0,
+            coef_x: 0.27, // (0.9 / sqrt(3))^2
+            coef_y: 0.27,
+            coef_z: 0.27,
+            filter_k: 0.0,
+            inject_x: 0.0,
+            inject_y: 0.0,
+            inject_z: 0.0,
+            inject_strength: 0.0,
+            inject_radius: 3.0,
+            osc_value: 0.0,
+            osc_x: 0.0,
+            osc_y: 0.0,
+            osc_z: 0.0,
+            osc_radius: 3.0,
+            listener_count: 1,
+            step_index: 0,
+            history_cap: HISTORY_CAP as u32,
+            slice_plane: 0,
+            slice_index: 0,
+            face_materials: [0; 8],
+            listeners: [0; MAX_LISTENERS * 4],
+        }
+    }
+}
+
+impl Acoustic3dParams {
+    pub fn set_listener(&mut self, i: usize, x: u32, y: u32, z: u32) {
+        if i < MAX_LISTENERS {
+            self.listeners[i * 4] = x;
+            self.listeners[i * 4 + 1] = y;
+            self.listeners[i * 4 + 2] = z;
+        }
+    }
+
+    pub fn set_face_materials(&mut self, faces: &[usize; 6]) {
+        for (i, &f) in faces.iter().enumerate() {
+            self.face_materials[i] = f as u32;
+        }
+    }
+}
+
+/// Pack the voxel map (one byte per voxel: 0 = air, v > 0 means
+/// material id v - 1) into u32 words, 4 voxels per word
+/// (little-endian byte order), for the shader.
+pub fn pack_voxels(voxels: &[u8]) -> Vec<u32> {
+    let mut out = vec![0u32; voxels.len().div_ceil(4)];
+    for (i, &v) in voxels.iter().enumerate() {
+        out[i / 4] |= (v as u32) << ((i % 4) * 8);
+    }
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Acoustic3dSliceParams {
+    pub n: u32,
+    pub slice_plane: u32,
+    pub slice_index: u32,
+    pub _pad: u32,
+}
+
+pub struct Acoustic3dSim {
+    pub n: u32,
+    fields: [wgpu::Buffer; 3],
+    /// Packed voxel map (see pack_voxels).
+    voxels: wgpu::Buffer,
+    /// (alpha_low, alpha_high) per material id, 16 slots.
+    materials: wgpu::Buffer,
+    /// One-pole filter state per voxel (boundary voxels only).
+    filter_state: wgpu::Buffer,
+    /// Listener histories: MAX_LISTENERS ring buffers back to back.
+    history: wgpu::Buffer,
+    uniform: wgpu::Buffer,
+    pipeline: wgpu::ComputePipeline,
+    bind_groups: [wgpu::BindGroup; 3],
+    /// Slice extraction pass (display refresh without stepping).
+    slice_uniform: wgpu::Buffer,
+    slice_pipeline: wgpu::ComputePipeline,
+    slice_bind_groups: [wgpu::BindGroup; 3],
+    rotation: usize,
+}
+
+impl Acoustic3dSim {
+    pub fn new(device: &wgpu::Device, n: u32, display_view: &wgpu::TextureView) -> Self {
+        let cells = (n as u64) * (n as u64) * (n as u64);
+        let fields = [
+            gpu::storage_buffer(device, "acoustic3d field 0", cells * 4, true),
+            gpu::storage_buffer(device, "acoustic3d field 1", cells * 4, true),
+            gpu::storage_buffer(device, "acoustic3d field 2", cells * 4, true),
+        ];
+        let voxels = gpu::storage_buffer(device, "acoustic3d voxels", cells.div_ceil(4) * 4, false);
+        let materials = gpu::storage_buffer(device, "acoustic3d materials", 16 * 8, false);
+        let filter_state = gpu::storage_buffer(device, "acoustic3d filter state", cells * 4, false);
+        let history = gpu::storage_buffer(
+            device,
+            "acoustic3d history",
+            (HISTORY_CAP as u64) * (MAX_LISTENERS as u64) * 4,
+            true,
+        );
+        let mut params = Acoustic3dParams::default();
+        params.n = n;
+        let uniform = gpu::uniform_buffer(device, "acoustic3d params", &params);
+
+        let layout = gpu::compute_layout(
+            device,
+            "acoustic3d layout",
+            &[
+                gpu::buf_entry(0, true, false),
+                gpu::buf_entry(1, true, false),
+                gpu::buf_entry(2, false, false),
+                gpu::buf_entry(3, true, false),
+                gpu::buf_entry(4, false, true),
+                gpu::storage_tex_entry(5),
+                gpu::buf_entry(6, false, false),
+                gpu::buf_entry(7, true, false),
+                gpu::buf_entry(8, false, false),
+            ],
+        );
+        let pipeline = gpu::compute_pipeline(
+            device,
+            "acoustic3d step",
+            include_str!("shaders/acoustic3d.wgsl"),
+            &layout,
+        );
+
+        let rotations: [(usize, usize, usize); 3] = [(0, 1, 2), (2, 0, 1), (1, 2, 0)];
+        let bind_groups = rotations.map(|(c, p, nx)| {
+            gpu::bind_group(
+                device,
+                "acoustic3d bg",
+                &layout,
+                &[
+                    wgpu::BindGroupEntry { binding: 0, resource: gpu::buf_res(&fields[c]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: gpu::buf_res(&fields[p]) },
+                    wgpu::BindGroupEntry { binding: 2, resource: gpu::buf_res(&fields[nx]) },
+                    wgpu::BindGroupEntry { binding: 3, resource: gpu::buf_res(&voxels) },
+                    wgpu::BindGroupEntry { binding: 4, resource: gpu::buf_res(&uniform) },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(display_view),
+                    },
+                    wgpu::BindGroupEntry { binding: 6, resource: gpu::buf_res(&history) },
+                    wgpu::BindGroupEntry { binding: 7, resource: gpu::buf_res(&materials) },
+                    wgpu::BindGroupEntry { binding: 8, resource: gpu::buf_res(&filter_state) },
+                ],
+            )
+        });
+
+        // Slice extraction pipeline: reads the current field +
+        // voxels and writes the selected slice to the display.
+        let slice_params = Acoustic3dSliceParams {
+            n,
+            slice_plane: 0,
+            slice_index: 0,
+            _pad: 0,
+        };
+        let slice_uniform = gpu::uniform_buffer(device, "acoustic3d slice params", &slice_params);
+        let slice_layout = gpu::compute_layout(
+            device,
+            "acoustic3d slice layout",
+            &[
+                gpu::buf_entry(0, true, false),
+                gpu::buf_entry(1, true, false),
+                gpu::buf_entry(2, false, true),
+                gpu::storage_tex_entry(3),
+            ],
+        );
+        let slice_pipeline = gpu::compute_pipeline(
+            device,
+            "acoustic3d slice",
+            include_str!("shaders/acoustic3d_slice.wgsl"),
+            &slice_layout,
+        );
+        let slice_bind_groups = rotations.map(|(c, _, _)| {
+            gpu::bind_group(
+                device,
+                "acoustic3d slice bg",
+                &slice_layout,
+                &[
+                    wgpu::BindGroupEntry { binding: 0, resource: gpu::buf_res(&fields[c]) },
+                    wgpu::BindGroupEntry { binding: 1, resource: gpu::buf_res(&voxels) },
+                    wgpu::BindGroupEntry { binding: 2, resource: gpu::buf_res(&slice_uniform) },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(display_view),
+                    },
+                ],
+            )
+        });
+
+        Self {
+            n,
+            fields,
+            voxels,
+            materials,
+            filter_state,
+            history,
+            uniform,
+            pipeline,
+            bind_groups,
+            slice_uniform,
+            slice_pipeline,
+            slice_bind_groups,
+            rotation: 0,
+        }
+    }
+
+    /// Refresh the display texture with the selected slice of the
+    /// current field, without advancing the simulation.
+    pub fn draw_slice(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        plane: SlicePlane,
+        index: u32,
+    ) {
+        let params = Acoustic3dSliceParams {
+            n: self.n,
+            slice_plane: plane.index(),
+            slice_index: index.min(self.n - 1),
+            _pad: 0,
+        };
+        queue.write_buffer(&self.slice_uniform, 0, bytemuck::bytes_of(&params));
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("acoustic3d slice"),
+            timestamp_writes: None,
+        });
+        gpu::dispatch(
+            &mut pass,
+            &self.slice_pipeline,
+            &self.slice_bind_groups[self.rotation],
+            self.n,
+            self.n,
+        );
+    }
+
+    /// Upload the voxel map (one byte per voxel; packed here).
+    pub fn upload_voxels(&self, queue: &wgpu::Queue, data: &[u8]) {
+        let packed = pack_voxels(data);
+        queue.write_buffer(&self.voxels, 0, bytemuck::cast_slice(&packed));
+    }
+
+    /// Upload the material table as (alpha_low, alpha_high) pairs.
+    pub fn upload_materials(&self, queue: &wgpu::Queue, table: &[(f32, f32)]) {
+        let mut padded = [[0.0f32; 2]; 16];
+        for (i, &(lo, hi)) in table.iter().take(16).enumerate() {
+            padded[i] = [lo, hi];
+        }
+        queue.write_buffer(&self.materials, 0, bytemuck::cast_slice(&padded));
+    }
+
+    pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
+        for f in &self.fields {
+            encoder.clear_buffer(f, 0, None);
+        }
+        encoder.clear_buffer(&self.history, 0, None);
+        encoder.clear_buffer(&self.filter_state, 0, None);
+    }
+
+    /// Buffer holding the current field (for probe readback).
+    pub fn curr_buffer(&self) -> &wgpu::Buffer {
+        let (c, _, _) = [(0usize, 1usize, 2usize), (2, 0, 1), (1, 2, 0)][self.rotation];
+        &self.fields[c]
+    }
+
+    pub fn step(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, params: &Acoustic3dParams) {
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(params));
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("acoustic3d step"),
+                timestamp_writes: None,
+            });
+            gpu::dispatch_3d(&mut pass, &self.pipeline, &self.bind_groups[self.rotation], self.n);
+        }
+        self.rotation = (self.rotation + 1) % 3;
+    }
+
+    /// Read back one listener's on-device history ring buffer in
+    /// chronological order (same scheme as the 2D sim).
+    pub fn read_history(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        listener: usize,
+        total_steps: u64,
+    ) -> Vec<f32> {
+        let count = (total_steps as usize).min(HISTORY_CAP);
+        if count == 0 || listener >= MAX_LISTENERS {
+            return Vec::new();
+        }
+        let bytes = (HISTORY_CAP as u64) * 4;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("acoustic3d history staging"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("acoustic3d history readback"),
+        });
+        encoder.copy_buffer_to_buffer(&self.history, (listener as u64) * bytes, &staging, 0, bytes);
+        queue.submit([encoder.finish()]);
+
+        let (tx, rx) = channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        if rx.recv().map(|r| r.is_err()).unwrap_or(true) {
+            return Vec::new();
+        }
+        let ring: Vec<f32> = {
+            let data = staging.slice(..).get_mapped_range();
+            bytemuck::cast_slice(&data).to_vec()
+        };
+        staging.unmap();
+        if (total_steps as usize) <= HISTORY_CAP {
+            ring[..count].to_vec()
+        } else {
+            let start = (total_steps as usize) % HISTORY_CAP;
+            let mut out = Vec::with_capacity(HISTORY_CAP);
+            out.extend_from_slice(&ring[start..]);
+            out.extend_from_slice(&ring[..start]);
+            out
+        }
+    }
+}
+
+// ------------------------------------------------------------------
 // Tests
 // ------------------------------------------------------------------
 
@@ -1292,6 +1812,90 @@ mod tests {
         for (_, db) in &sm_flat {
             assert!((db + 6.0).abs() <= 0.1, "flat response drifted to {db} dB");
         }
+    }
+
+    #[test]
+    fn params_3d_for_5x4x3_at_128() {
+        let g = acoustic_grid_params_3d(5.0, 4.0, 3.0, 128);
+        // dx = 5/128, dy = 4/128, dz = 3/128 (exact binary fractions).
+        assert!((g.dx_m - 0.039_062_5).abs() < 1e-9, "dx = {}", g.dx_m);
+        assert!((g.dy_m - 0.031_25).abs() < 1e-9, "dy = {}", g.dy_m);
+        assert!((g.dz_m - 0.023_437_5).abs() < 1e-9, "dz = {}", g.dz_m);
+        assert!((g.dx_m * 1000.0 - 39.0625).abs() < 1e-4);
+        assert!((g.dy_m * 1000.0 - 31.25).abs() < 1e-4);
+        assert!((g.dz_m * 1000.0 - 23.4375).abs() < 1e-4);
+        // dt from the 3D CFL formula, computed independently here.
+        let expected_dt = 0.9f32
+            / (343.0
+                * (1.0 / (g.dx_m * g.dx_m)
+                    + 1.0 / (g.dy_m * g.dy_m)
+                    + 1.0 / (g.dz_m * g.dz_m))
+                    .sqrt());
+        assert!(
+            (g.dt_s - expected_dt).abs() / expected_dt < 0.002,
+            "dt = {} s, expected {} s",
+            g.dt_s,
+            expected_dt
+        );
+        assert!((g.dt_s * 1e6 - 44.36).abs() < 0.2, "dt = {} µs", g.dt_s * 1e6);
+        // Stability: coefficient sum = CFL_SAFETY^2 = 0.81 <= 1.
+        assert!((g.coef_x + g.coef_y + g.coef_z - 0.81).abs() < 1e-5);
+        // f_max = 343 / (10 * dz) ≈ 1463.5 Hz.
+        assert!((g.f_max_hz - 1463.5).abs() < 1.0, "f_max = {}", g.f_max_hz);
+        assert!((g.sample_rate_hz - 1.0 / g.dt_s).abs() < 0.01);
+        assert_eq!(g.cells, 128 * 128 * 128);
+        // @256: cells and memory grow as n^3.
+        let g256 = acoustic_grid_params_3d(5.0, 4.0, 3.0, 256);
+        assert_eq!(g256.cells, 16_777_216);
+        assert!((g256.f_max_hz - 2927.0).abs() < 2.0, "f_max@256 = {}", g256.f_max_hz);
+        assert!((g256.dt_s * 1e6 - 22.18).abs() < 0.2, "dt@256 = {} µs", g256.dt_s * 1e6);
+        assert!(acoustic3d_memory_mb(256) > acoustic3d_memory_mb(128) * 7.0);
+    }
+
+    #[test]
+    fn slice_extraction_and_voxel_packing() {
+        // Pattern field p = x + 100*y + 10000*z on an 8^3 volume.
+        let n = 8u32;
+        let mut field = vec![0.0f32; (n * n * n) as usize];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    field[voxel_index(n, x, y, z)] =
+                        x as f32 + 100.0 * y as f32 + 10000.0 * z as f32;
+                }
+            }
+        }
+        // XY slice at z = 3: value(u, v) = u + 100*v + 30000.
+        let xy = extract_slice(&field, n, SlicePlane::Xy, 3);
+        assert_eq!(xy.len(), 64);
+        for v in 0..n {
+            for u in 0..n {
+                assert_eq!(xy[(v * n + u) as usize], u as f32 + 100.0 * v as f32 + 30000.0);
+            }
+        }
+        // XZ slice at y = 2: value(u, v) = u + 200 + 10000*v.
+        let xz = extract_slice(&field, n, SlicePlane::Xz, 2);
+        for v in 0..n {
+            for u in 0..n {
+                assert_eq!(xz[(v * n + u) as usize], u as f32 + 200.0 + 10000.0 * v as f32);
+            }
+        }
+        // YZ slice at x = 5: value(u, v) = 5 + 100*u + 10000*v.
+        let yz = extract_slice(&field, n, SlicePlane::Yz, 5);
+        for v in 0..n {
+            for u in 0..n {
+                assert_eq!(yz[(v * n + u) as usize], 5.0 + 100.0 * u as f32 + 10000.0 * v as f32);
+            }
+        }
+        // Coordinate mapping round-trips.
+        for plane in [SlicePlane::Xy, SlicePlane::Xz, SlicePlane::Yz] {
+            let (x, y, z) = plane.to_xyz(1, 2, 3);
+            assert_eq!(plane.from_xyz(x, y, z), (1, 2, 3));
+        }
+        // Voxel packing: 4 bytes per word, little-endian.
+        let packed = pack_voxels(&[1, 2, 3, 4, 5]);
+        assert_eq!(packed, vec![0x0403_0201, 0x0000_0005]);
+        assert!(pack_voxels(&[]).is_empty());
     }
 
     #[test]

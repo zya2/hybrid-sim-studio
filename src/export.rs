@@ -26,6 +26,19 @@ pub struct AnalysisMeta {
     pub source_cell: (f32, f32),
     /// Listener positions in grid cells.
     pub listener_cells: Vec<(u32, u32)>,
+    /// True when the analysis came from the 3D acoustic mode (v0.6);
+    /// the fields below are only written to the header then.
+    pub dimension_3d: bool,
+    /// Room depth in metres (3D only).
+    pub room_depth_m: f32,
+    /// Cell size along z in metres (3D only).
+    pub dz_m: f32,
+    /// Room-face materials summary (3D only).
+    pub face_materials: String,
+    /// Source position in voxel coordinates (3D only).
+    pub source_cell3d: (f32, f32, f32),
+    /// Listener positions in voxel coordinates (3D only).
+    pub listener_cells3d: Vec<(u32, u32, u32)>,
 }
 
 /// One listener's analysis results for the CSV export (also used
@@ -38,6 +51,39 @@ pub struct ListenerExport {
 }
 
 fn meta_header(meta: &AnalysisMeta) -> String {
+    if meta.dimension_3d {
+        let listeners: Vec<String> = meta
+            .listener_cells3d
+            .iter()
+            .map(|(x, y, z)| format!("({x}, {y}, {z})"))
+            .collect();
+        return format!(
+            "# Hybrid Sim Studio v{} acoustic analysis export (3D)\n\
+             # room: {:.2} m (W) x {:.2} m (D) x {:.2} m (H), grid: {}^3\n\
+             # dx: {:.3} mm, dy: {:.3} mm, dz: {:.3} mm, dt: {:.3} us, sample_rate: {:.1} Hz\n\
+             # f_max: {:.1} Hz (10 points per wavelength)\n\
+             # face_materials: {}\n\
+             # wall_materials: {}\n\
+             # source_cell: ({:.1}, {:.1}, {:.1}), listener_cells: {}\n",
+            env!("CARGO_PKG_VERSION"),
+            meta.room_width_m,
+            meta.room_depth_m,
+            meta.room_height_m,
+            meta.grid,
+            meta.dx_m * 1000.0,
+            meta.dy_m * 1000.0,
+            meta.dz_m * 1000.0,
+            meta.dt_s * 1e6,
+            1.0 / meta.dt_s,
+            meta.f_max_hz,
+            meta.face_materials,
+            meta.materials_summary,
+            meta.source_cell3d.0,
+            meta.source_cell3d.1,
+            meta.source_cell3d.2,
+            listeners.join(", "),
+        );
+    }
     let listeners: Vec<String> = meta
         .listener_cells
         .iter()
@@ -135,11 +181,17 @@ pub fn response_csv(
     }
     // --- Per-listener sections (full metric detail)
     for (i, l) in listeners.iter().enumerate() {
-        let cell = meta
-            .listener_cells
-            .get(i)
-            .map(|(x, y)| format!("({x}, {y})"))
-            .unwrap_or_else(|| "(?, ?)".to_string());
+        let cell = if meta.dimension_3d {
+            meta.listener_cells3d
+                .get(i)
+                .map(|(x, y, z)| format!("({x}, {y}, {z})"))
+                .unwrap_or_else(|| "(?, ?, ?)".to_string())
+        } else {
+            meta.listener_cells
+                .get(i)
+                .map(|(x, y)| format!("({x}, {y})"))
+                .unwrap_or_else(|| "(?, ?)".to_string())
+        };
         out.push_str(&format!("# listener {} {} cell {}:\n", i + 1, l.label, cell));
         let m = &l.broadband;
         out.push_str(&format!(
@@ -337,6 +389,12 @@ mod tests {
             materials_summary: "カーペット: 120 cells".to_string(),
             source_cell: (64.0, 128.0),
             listener_cells: vec![(400, 256), (100, 100)],
+            dimension_3d: false,
+            room_depth_m: 0.0,
+            dz_m: 0.0,
+            face_materials: String::new(),
+            source_cell3d: (0.0, 0.0, 0.0),
+            listener_cells3d: Vec::new(),
         };
         let bands: Vec<BandMetrics> = crate::acoustic::OCTAVE_BANDS_HZ
             .iter()
@@ -377,6 +435,21 @@ mod tests {
         assert!(csv.contains("1000.00,0.000"));
         let csv_ref = response_csv(&meta, &pts, Some(&pts), &listeners, &average);
         assert!(csv_ref.contains("freq_hz,db,reference_db"));
+
+        // 3D meta writes the 3D header lines instead.
+        let mut meta3d = meta.clone();
+        meta3d.dimension_3d = true;
+        meta3d.room_depth_m = 4.0;
+        meta3d.dz_m = 3.0 / 128.0;
+        meta3d.grid = 128;
+        meta3d.face_materials = "床: カーペット, 天井: コンクリート".to_string();
+        meta3d.source_cell3d = (32.0, 64.0, 20.0);
+        meta3d.listener_cells3d = vec![(100, 64, 20), (10, 10, 10)];
+        let csv3d = response_csv(&meta3d, &pts, None, &listeners, &average);
+        assert!(csv3d.contains("acoustic analysis export (3D)"));
+        assert!(csv3d.contains("# room: 6.00 m (W) x 4.00 m (D) x 4.00 m (H), grid: 128^3"));
+        assert!(csv3d.contains("# face_materials: 床: カーペット"));
+        assert!(csv3d.contains("# listener 1 L1 cell (100, 64, 20):"));
 
         let wcsv = waveform_csv(&[0.0, 0.5, -0.5], 0.001);
         assert!(wcsv.starts_with("time_s,listener1\n"));

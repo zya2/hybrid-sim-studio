@@ -1,14 +1,15 @@
-//! Project save / load (v0.4, format v2 in v0.5): the whole GUI
-//! state persisted as one JSON document (see DESIGN.md
-//! "プロジェクトファイル形式").
+//! Project save / load (v0.4, format v2 in v0.5, v3 in v0.6):
+//! the whole GUI state persisted as one JSON document (see
+//! DESIGN.md "プロジェクトファイル形式").
 //!
 //! Format:
-//! - `version` field (currently 2). Version 1 files (v0.4) are
+//! - `version` field (currently 3). Version 1 files (v0.4) are
 //!   accepted and migrated: the single absorption slider becomes
 //!   the custom material (all bands = old value), painted walls
 //!   get that material, and the single listener becomes the
-//!   listener list. Unknown versions return an error; the app
-//!   shows it in the status line instead of panicking.
+//!   listener list. Version 2 files (v0.5) load as 2D projects.
+//!   Unknown versions return an error; the app shows it in the
+//!   status line instead of panicking.
 //! - The obstacle bitmap is shared by all modules in the app (one
 //!   `obstacles` array), so it is stored once: grid*grid bytes, one per
 //!   cell (0 = free, 1 = wall), base64-encoded (standard alphabet,
@@ -17,10 +18,17 @@
 //!   bytes of material ids, meaningful on wall cells.
 //! - Acoustic source/listener positions are stored in grid-cell
 //!   coordinates, exactly as the app keeps them.
+//! - 3D state (v3): dimension flag, room depth, 3D grid size, the
+//!   voxel map run-length encoded then base64 (a mostly-air
+//!   256^3 volume stays a few KB instead of 16 MB of raw bytes),
+//!   the six room-face materials, and 3D source/listener cells.
+//!   Voxel bytes: 0 = air, v > 0 = wall with material id v - 1.
+//!   RLE record format: repeated (value: u8, run_length: u32
+//!   little-endian) pairs covering the volume in x,y,z order.
 
 use serde::{Deserialize, Serialize};
 
-pub const PROJECT_VERSION: u32 = 2;
+pub const PROJECT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QualityState {
@@ -105,6 +113,49 @@ pub struct AcousticState {
     /// Base64 of grid*grid material-id bytes (v2).
     #[serde(default)]
     pub material_map_b64: String,
+    /// "2d" or "3d" (v3; v1/v2 files default to "2d").
+    #[serde(default = "default_dimension")]
+    pub dimension: String,
+    /// Room depth in metres (v3, 3D mode; y extent).
+    #[serde(default = "default_room_depth")]
+    pub room_depth_m: f32,
+    /// 3D grid edge length (v3; one of 64/96/128/192/256).
+    #[serde(default = "default_grid3d")]
+    pub grid3d: u32,
+    /// Base64 of the RLE-encoded voxel map (v3, grid3d^3 voxels).
+    #[serde(default)]
+    pub voxels_rle_b64: String,
+    /// Room-face material ids [x-, x+, y-, y+, z-, z+] (v3).
+    #[serde(default)]
+    pub face_materials: Vec<usize>,
+    /// 3D source position in voxel coordinates (v3).
+    #[serde(default)]
+    pub source_pos3d: [f32; 3],
+    /// 3D listener positions in voxel coordinates (v3, 1..=4).
+    #[serde(default)]
+    pub listeners3d: Vec<[u32; 3]>,
+    /// Slice plane for the 3D view: "xy" | "xz" | "yz" (v3).
+    #[serde(default = "default_slice_plane")]
+    pub slice_plane: String,
+    /// Slice index along the out-of-plane axis (v3).
+    #[serde(default)]
+    pub slice_index: u32,
+}
+
+fn default_dimension() -> String {
+    "2d".to_string()
+}
+
+fn default_room_depth() -> f32 {
+    5.0
+}
+
+fn default_grid3d() -> u32 {
+    128
+}
+
+fn default_slice_plane() -> String {
+    "xy".to_string()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -129,12 +180,13 @@ impl ProjectFile {
     }
 
     /// Parse and validate. Any problem (bad JSON, unknown version,
-    /// obstacle/material size mismatch) is an Err with a
-    /// user-facing message. Version 1 files are migrated to v2.
+    /// obstacle/material/voxel size mismatch) is an Err with a
+    /// user-facing message. Version 1 files are migrated (via the
+    /// v2 material model) and v1/v2 files load as 2D projects.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let mut p: ProjectFile =
             serde_json::from_str(text).map_err(|e| format!("プロジェクトファイルを読み取れません: {e}"))?;
-        if p.version != 1 && p.version != PROJECT_VERSION {
+        if p.version == 0 || p.version > PROJECT_VERSION {
             return Err(format!(
                 "未対応のプロジェクト形式です (version {}、対応は 1〜{})",
                 p.version, PROJECT_VERSION
@@ -178,6 +230,50 @@ impl ProjectFile {
             p.acoustic.listeners = vec![p.acoustic.listener_pos];
         }
         p.acoustic.listeners.truncate(crate::acoustic::MAX_LISTENERS);
+        // v3 (3D) validation. v1/v2 files have dimension "2d" by
+        // default and skip this entirely.
+        if p.acoustic.dimension == "3d" {
+            if !crate::acoustic::GRID3D_SIZES.contains(&p.acoustic.grid3d) {
+                return Err(format!(
+                    "3Dグリッドサイズが不正です ({})",
+                    p.acoustic.grid3d
+                ));
+            }
+            let n = p.acoustic.grid3d as usize;
+            let voxels = p.voxels()?;
+            if voxels.len() != n * n * n {
+                return Err(format!(
+                    "ボクセルデータのサイズがグリッドと一致しません ({} voxels, グリッド {} は {} voxels)",
+                    voxels.len(),
+                    p.acoustic.grid3d,
+                    n * n * n
+                ));
+            }
+            if voxels
+                .iter()
+                .any(|&v| v > 0 && (v as usize - 1) >= p.acoustic.materials.len())
+            {
+                return Err("ボクセルデータに未定義の材質IDが含まれています".to_string());
+            }
+            if p.acoustic.face_materials.len() != 6 {
+                p.acoustic.face_materials = vec![p.acoustic.outer_material; 6];
+            }
+            if p
+                .acoustic
+                .face_materials
+                .iter()
+                .any(|&f| f >= p.acoustic.materials.len())
+            {
+                return Err("部屋面の材質指定が不正です".to_string());
+            }
+            p.acoustic.listeners3d.truncate(crate::acoustic::MAX_LISTENERS);
+        } else if p.acoustic.dimension != "2d" {
+            return Err(format!(
+                "次元指定が不正です ({})",
+                p.acoustic.dimension
+            ));
+        }
+        p.version = PROJECT_VERSION;
         Ok(p)
     }
 
@@ -221,6 +317,17 @@ impl ProjectFile {
     pub fn material_map(&self) -> Vec<u8> {
         base64_decode(&self.acoustic.material_map_b64).unwrap_or_default()
     }
+
+    /// Decode the stored 3D voxel map (RLE + base64). An empty
+    /// stored string (2D projects) decodes to an empty map.
+    pub fn voxels(&self) -> Result<Vec<u8>, String> {
+        if self.acoustic.voxels_rle_b64.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rle = base64_decode(&self.acoustic.voxels_rle_b64)
+            .map_err(|e| format!("ボクセルデータが壊れています: {e}"))?;
+        rle_decode(&rle).map_err(|e| format!("ボクセルデータが壊れています: {e}"))
+    }
 }
 
 /// Encode the app's f32 obstacle array (values > 0.5 are walls).
@@ -235,6 +342,49 @@ pub fn encode_obstacles(obstacles: &[f32]) -> String {
 /// Encode the per-cell material map (one material id byte per cell).
 pub fn encode_material_map(map: &[u8]) -> String {
     base64_encode(map)
+}
+
+/// Encode the 3D voxel map as base64 of RLE bytes (v3).
+pub fn encode_voxels(voxels: &[u8]) -> String {
+    base64_encode(&rle_encode(voxels))
+}
+
+// ------------------------------------------------------------------
+// Run-length encoding for the voxel map (v3): repeated records of
+// (value: u8, run_length: u32 little-endian). A mostly-air volume
+// compresses to a handful of records.
+// ------------------------------------------------------------------
+
+pub fn rle_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let value = data[i];
+        let mut run: u32 = 1;
+        while i + (run as usize) < data.len() && data[i + run as usize] == value {
+            run += 1;
+        }
+        out.push(value);
+        out.extend_from_slice(&run.to_le_bytes());
+        i += run as usize;
+    }
+    out
+}
+
+pub fn rle_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() % 5 != 0 {
+        return Err("RLE length is not a multiple of 5".into());
+    }
+    let mut out = Vec::new();
+    for rec in data.chunks(5) {
+        let value = rec[0];
+        let run = u32::from_le_bytes([rec[1], rec[2], rec[3], rec[4]]) as usize;
+        if run == 0 {
+            return Err("RLE run length is zero".into());
+        }
+        out.resize(out.len() + run, value);
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------
@@ -309,6 +459,22 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// 64^3 voxel map with a wall slab and a few scattered walls
+    /// (material ids stored as id + 1; 0 = air).
+    fn sample_voxels() -> Vec<u8> {
+        let n = 64usize;
+        let mut voxels = vec![0u8; n * n * n];
+        // Wall slab at y = 10 with material 4 (carpet) -> byte 5.
+        for z in 0..n {
+            for x in 0..n {
+                voxels[(z * n + 10) * n + x] = 5;
+            }
+        }
+        voxels[0] = 1; // material 0
+        voxels[n * n * n - 1] = 9; // material 8 (custom)
+        voxels
+    }
+
     fn sample_project() -> ProjectFile {
         let grid = 64u32;
         let mut obstacles = vec![0.0f32; (grid * grid) as usize];
@@ -368,6 +534,15 @@ mod tests {
                 materials,
                 outer_material: 3,
                 material_map_b64: encode_material_map(&material_map),
+                dimension: "3d".to_string(),
+                room_depth_m: 5.5,
+                grid3d: 64,
+                voxels_rle_b64: encode_voxels(&sample_voxels()),
+                face_materials: vec![0, 1, 2, 3, 4, 5],
+                source_pos3d: [16.0, 32.0, 20.0],
+                listeners3d: vec![[48, 32, 20], [10, 10, 10]],
+                slice_plane: "xz".to_string(),
+                slice_index: 21,
             },
             obstacles_b64: encode_obstacles(&obstacles),
         }
@@ -394,6 +569,73 @@ mod tests {
         assert_eq!(map[64 * 64 - 1], 1);
         assert_eq!(q.acoustic.listeners, vec![[48, 32], [20, 10], [60, 60]]);
         assert_eq!(q.acoustic.outer_material, 3);
+        // 3D state (v3) survives the round trip too.
+        assert_eq!(q.acoustic.dimension, "3d");
+        assert_eq!(q.acoustic.grid3d, 64);
+        assert_eq!(q.acoustic.face_materials, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(q.acoustic.listeners3d, vec![[48, 32, 20], [10, 10, 10]]);
+        assert_eq!(q.acoustic.slice_plane, "xz");
+        assert_eq!(q.acoustic.slice_index, 21);
+        let voxels = q.voxels().expect("voxels decode");
+        assert_eq!(voxels, sample_voxels());
+    }
+
+    #[test]
+    fn rle_round_trip_and_compression() {
+        // Empty, single value, alternating, and long runs.
+        for data in [
+            Vec::new(),
+            vec![7u8],
+            vec![1u8, 2, 1, 2, 1, 2],
+            vec![0u8; 100_000],
+            {
+                let mut v = vec![0u8; 5000];
+                v.extend([3u8; 17]);
+                v.extend([0u8; 999]);
+                v.push(9);
+                v
+            },
+        ] {
+            let enc = rle_encode(&data);
+            let dec = rle_decode(&enc).expect("decode");
+            assert_eq!(data, dec);
+        }
+        // A mostly-air 256^3 volume must stay tiny.
+        let big = vec![0u8; 256 * 256 * 256];
+        let enc = rle_encode(&big);
+        assert_eq!(enc.len(), 5, "one run record for an empty volume");
+        assert_eq!(rle_decode(&enc).unwrap().len(), big.len());
+        // Malformed input is an error, not a panic.
+        assert!(rle_decode(&[1, 2, 3]).is_err());
+        assert!(rle_decode(&[1, 0, 0, 0, 0]).is_err()); // zero run
+    }
+
+    #[test]
+    fn project_v2_loads_as_2d() {
+        // A v2 file (v0.5): strip every v3 field from the JSON.
+        let p = sample_project();
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["version"] = serde_json::json!(2);
+        let ac = v["acoustic"].as_object_mut().unwrap();
+        for key in [
+            "dimension",
+            "room_depth_m",
+            "grid3d",
+            "voxels_rle_b64",
+            "face_materials",
+            "source_pos3d",
+            "listeners3d",
+            "slice_plane",
+            "slice_index",
+        ] {
+            ac.remove(key);
+        }
+        let q = ProjectFile::from_json(&v.to_string()).expect("v2 must load");
+        assert_eq!(q.version, PROJECT_VERSION);
+        assert_eq!(q.acoustic.dimension, "2d");
+        assert_eq!(q.acoustic.grid3d, 128);
+        assert!(q.voxels().unwrap().is_empty());
+        assert_eq!(q.acoustic.listeners, vec![[48, 32], [20, 10], [60, 60]]);
     }
 
     #[test]

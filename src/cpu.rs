@@ -827,6 +827,276 @@ impl CpuAcousticSim {
     }
 }
 
+// ---------------------------------------------------------------- Acoustic 3D
+
+fn clamp_idx3(x: i32, y: i32, z: i32, n: u32) -> usize {
+    let m = n as i32 - 1;
+    let cx = x.clamp(0, m) as usize;
+    let cy = y.clamp(0, m) as usize;
+    let cz = z.clamp(0, m) as usize;
+    (cz * n as usize + cy) * n as usize + cx
+}
+
+/// CPU 3D FDTD acoustic solver mirroring src/shaders/acoustic3d.wgsl
+/// (v0.6): 7-point leapfrog stencil with per-axis coefficients and
+/// the same 2-band material boundary loss. Voxels are one byte
+/// each (0 = air, v > 0 = wall with material id v - 1); the six
+/// outer room faces carry their own materials. Neighbour search
+/// order for the boundary material: -x, +x, -y, +y, -z, +z, then
+/// faces x-, x+, y-, y+, z-, z+ (identical to the shader). Steps
+/// run Rayon-parallel over z-planes.
+pub struct CpuAcoustic3dSim {
+    pub n: u32,
+    curr: Vec<f32>,
+    prev: Vec<f32>,
+    next: Vec<f32>,
+    voxels: Vec<u8>,
+    /// (alpha_low, alpha_high) per material id.
+    materials: Vec<(f32, f32)>,
+    /// Material ids of the six outer faces [x-, x+, y-, y+, z-, z+].
+    face_materials: [usize; 6],
+    /// Precomputed boundary material per voxel: 0xFF = not a
+    /// boundary voxel, otherwise the material id. Rebuilt whenever
+    /// voxels/materials/faces change.
+    boundary_mat: Vec<u8>,
+    /// One-pole filter state per voxel (boundary voxels only).
+    filter_state: Vec<f32>,
+}
+
+impl CpuAcoustic3dSim {
+    pub fn new(n: u32) -> Self {
+        let cells = (n as usize) * (n as usize) * (n as usize);
+        let mut sim = Self {
+            n,
+            curr: vec![0.0; cells],
+            prev: vec![0.0; cells],
+            next: vec![0.0; cells],
+            voxels: vec![0; cells],
+            materials: crate::acoustic::material_presets()
+                .iter()
+                .map(|m| (m.alpha_low(), m.alpha_high()))
+                .collect(),
+            face_materials: [0; 6],
+            boundary_mat: vec![0xFF; cells],
+            filter_state: vec![0.0; cells],
+        };
+        sim.recompute_boundary();
+        sim
+    }
+
+    pub fn set_voxels(&mut self, data: &[u8]) {
+        if data.len() == self.voxels.len() {
+            self.voxels.copy_from_slice(data);
+            self.recompute_boundary();
+        }
+    }
+
+    /// Set the material table ((alpha_low, alpha_high) per id) and
+    /// the six outer-face material ids.
+    pub fn set_materials(&mut self, table: Vec<(f32, f32)>, face_materials: [usize; 6]) {
+        if !table.is_empty() {
+            self.materials = table;
+            let last = self.materials.len() - 1;
+            self.face_materials = face_materials.map(|f| f.min(last));
+            self.recompute_boundary();
+        }
+    }
+
+    fn recompute_boundary(&mut self) {
+        let n = self.n;
+        let voxels = &self.voxels;
+        let faces = self.face_materials;
+        let plane = (n as usize) * (n as usize);
+        self.boundary_mat
+            .par_chunks_mut(plane)
+            .enumerate()
+            .for_each(|(z, slab)| {
+                let z = z as i32;
+                for (j, out) in slab.iter_mut().enumerate() {
+                    let x = (j % n as usize) as i32;
+                    let y = (j / n as usize) as i32;
+                    let i = clamp_idx3(x, y, z, n);
+                    if voxels[i] > 0 {
+                        *out = 0xFF;
+                        continue;
+                    }
+                    let mut found: Option<u8> = None;
+                    for (nx, ny, nz) in [
+                        (x - 1, y, z),
+                        (x + 1, y, z),
+                        (x, y - 1, z),
+                        (x, y + 1, z),
+                        (x, y, z - 1),
+                        (x, y, z + 1),
+                    ] {
+                        let v = voxels[clamp_idx3(nx, ny, nz, n)];
+                        if v > 0 {
+                            found = Some(v - 1);
+                            break;
+                        }
+                    }
+                    *out = match found {
+                        Some(id) => id,
+                        None => {
+                            let m = n as i32 - 1;
+                            if x == 0 {
+                                faces[0] as u8
+                            } else if x == m {
+                                faces[1] as u8
+                            } else if y == 0 {
+                                faces[2] as u8
+                            } else if y == m {
+                                faces[3] as u8
+                            } else if z == 0 {
+                                faces[4] as u8
+                            } else if z == m {
+                                faces[5] as u8
+                            } else {
+                                0xFF
+                            }
+                        }
+                    };
+                }
+            });
+    }
+
+    pub fn clear(&mut self) {
+        for buf in [&mut self.curr, &mut self.prev, &mut self.next] {
+            buf.par_iter_mut().for_each(|v| *v = 0.0);
+        }
+        self.filter_state.par_iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    pub fn probe(&self, x: u32, y: u32, z: u32) -> f32 {
+        self.curr[clamp_idx3(x as i32, y as i32, z as i32, self.n)]
+    }
+
+    /// Total field energy (sum of squares of the current field).
+    /// Diagnostic helper, exercised by the unit tests.
+    #[allow(dead_code)]
+    pub fn energy(&self) -> f64 {
+        self.curr.iter().map(|v| (*v as f64) * (*v as f64)).sum()
+    }
+
+    /// Overwrite the current field (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn set_curr(&mut self, values: &[f32]) {
+        if values.len() == self.curr.len() {
+            self.curr.copy_from_slice(values);
+        }
+    }
+
+    /// Extract the current field's slice (n x n, row-major).
+    pub fn curr_slice(&self, plane: crate::acoustic::SlicePlane, index: u32) -> Vec<f32> {
+        crate::acoustic::extract_slice(&self.curr, self.n, plane, index)
+    }
+
+    pub fn step(&mut self, params: &crate::acoustic::Acoustic3dParams) {
+        let n = self.n;
+        let plane = (n as usize) * (n as usize);
+        let curr = &self.curr;
+        let prev = &self.prev;
+        let voxels = &self.voxels;
+        let boundary_mat = &self.boundary_mat;
+        let materials = &self.materials;
+        let (coef_x, coef_y, coef_z) = (params.coef_x, params.coef_y, params.coef_z);
+        let filter_k = params.filter_k;
+        self.next
+            .par_chunks_mut(plane)
+            .zip(self.filter_state.par_chunks_mut(plane))
+            .enumerate()
+            .for_each(|(z, (slab, sslab))| {
+                let z = z as i32;
+                for (j, out) in slab.iter_mut().enumerate() {
+                    let x = (j % n as usize) as i32;
+                    let y = (j / n as usize) as i32;
+                    let i = clamp_idx3(x, y, z, n);
+                    if voxels[i] > 0 {
+                        *out = 0.0;
+                        continue;
+                    }
+                    let c = curr[i];
+                    let lap_x = curr[clamp_idx3(x - 1, y, z, n)]
+                        + curr[clamp_idx3(x + 1, y, z, n)]
+                        - 2.0 * c;
+                    let lap_y = curr[clamp_idx3(x, y - 1, z, n)]
+                        + curr[clamp_idx3(x, y + 1, z, n)]
+                        - 2.0 * c;
+                    let lap_z = curr[clamp_idx3(x, y, z - 1, n)]
+                        + curr[clamp_idx3(x, y, z + 1, n)]
+                        - 2.0 * c;
+                    let mut v = 2.0 * c - prev[i]
+                        + coef_x * lap_x
+                        + coef_y * lap_y
+                        + coef_z * lap_z;
+                    if params.inject_strength != 0.0 {
+                        let dx = x as f32 - params.inject_x;
+                        let dy = y as f32 - params.inject_y;
+                        let dz = z as f32 - params.inject_z;
+                        let r2 = (params.inject_radius * params.inject_radius).max(1.0);
+                        v += params.inject_strength
+                            * (-(dx * dx + dy * dy + dz * dz) / r2).exp();
+                    }
+                    if params.osc_value != 0.0 {
+                        let dx = x as f32 - params.osc_x;
+                        let dy = y as f32 - params.osc_y;
+                        let dz = z as f32 - params.osc_z;
+                        let r2 = (params.osc_radius * params.osc_radius).max(1.0);
+                        v += params.osc_value * (-(dx * dx + dy * dy + dz * dz) / r2).exp();
+                    }
+                    let bm = boundary_mat[i];
+                    if bm != 0xFF {
+                        let (alpha_low, alpha_high) = materials
+                            .get(bm as usize)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        v = crate::acoustic::boundary_filter_step(
+                            &mut sslab[j],
+                            v,
+                            filter_k,
+                            alpha_low,
+                            alpha_high,
+                        );
+                    }
+                    *out = v;
+                }
+            });
+        std::mem::swap(&mut self.curr, &mut self.next);
+        std::mem::swap(&mut self.prev, &mut self.next);
+    }
+
+    /// Render the selected slice with the same colour mapping as
+    /// acoustic3d.wgsl (walls grey).
+    pub fn render_slice_rgba(
+        &self,
+        plane: crate::acoustic::SlicePlane,
+        index: u32,
+        out: &mut Vec<u8>,
+    ) {
+        let n = self.n;
+        let slice = self.curr_slice(plane, index);
+        out.resize((n as usize) * (n as usize) * 4, 0);
+        out.par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(j, px)| {
+                let u = (j % n as usize) as u32;
+                let v = (j / n as usize) as u32;
+                let (x, y, z) = plane.to_xyz(u, v, index.min(n - 1));
+                if self.voxels[clamp_idx3(x as i32, y as i32, z as i32, n)] > 0 {
+                    px[0] = to_byte(0.35);
+                    px[1] = to_byte(0.35);
+                    px[2] = to_byte(0.38);
+                } else {
+                    let p = slice[j];
+                    px[0] = to_byte(p * 1.6);
+                    px[1] = to_byte(p.abs() * 0.35);
+                    px[2] = to_byte(-p * 1.6);
+                }
+                px[3] = 255;
+            });
+    }
+}
+
 // ---------------------------------------------------------------- Tests
 
 #[cfg(test)]
@@ -1132,5 +1402,119 @@ mod tests {
             reduction_4k < 1.0,
             "carpet 4 kHz late energy must be below the reflective room's: factor {reduction_4k}"
         );
+    }
+
+    fn params3d_for(n: u32, room: f32) -> crate::acoustic::Acoustic3dParams {
+        let g = crate::acoustic::acoustic_grid_params_3d(room, room, room, n);
+        let mut p = crate::acoustic::Acoustic3dParams::default();
+        p.n = n;
+        p.coef_x = g.coef_x;
+        p.coef_y = g.coef_y;
+        p.coef_z = g.coef_z;
+        p.filter_k = crate::acoustic::boundary_filter_k(g.dt_s);
+        p
+    }
+
+    #[test]
+    fn acoustic3d_mirror_symmetry() {
+        // Cubic room, odd n so the centre voxel is exact. A pulse
+        // at the centre must produce mirror-symmetric pressures.
+        let n = 65u32;
+        let mut sim = CpuAcoustic3dSim::new(n);
+        let table: Vec<(f32, f32)> = crate::acoustic::material_presets()
+            .iter()
+            .map(|m| (m.alpha_low(), m.alpha_high()))
+            .collect();
+        sim.set_materials(table, [7; 6]); // 7 = 完全反射 on all faces
+        let mut p = params3d_for(n, 3.0);
+        p.inject_x = 32.0;
+        p.inject_y = 32.0;
+        p.inject_z = 32.0;
+        p.inject_strength = 2.0;
+        p.inject_radius = 3.0;
+        sim.step(&p);
+        p.inject_strength = 0.0;
+        // In 3D the pulse is a thin expanding shell (sharp Huygens
+        // propagation), so compare the peak |pressure| each probe
+        // sees as the front passes, not an instantaneous value.
+        let probes = [(42, 32, 32), (22, 32, 32), (32, 42, 32), (32, 32, 22)];
+        let mut peaks = [0.0f32; 4];
+        for _ in 0..80 {
+            sim.step(&p);
+            for (i, &(x, y, z)) in probes.iter().enumerate() {
+                peaks[i] = peaks[i].max(sim.probe(x, y, z).abs());
+            }
+        }
+        assert!(peaks[0] > 1e-3, "wave must reach the probes, peak = {}", peaks[0]);
+        for (i, name) in ["x-", "y+", "z-"].iter().enumerate() {
+            let rel = (peaks[0] - peaks[i + 1]).abs() / peaks[0];
+            assert!(
+                rel < 1e-4,
+                "probe {name} peak = {} vs x+ = {} (rel diff {rel})",
+                peaks[i + 1],
+                peaks[0]
+            );
+        }
+        assert!(sim.curr.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn acoustic3d_absorptive_faces_reduce_energy() {
+        let n = 48u32;
+        let run = |faces: [usize; 6]| -> f64 {
+            let mut sim = CpuAcoustic3dSim::new(n);
+            // Material 0 = reflective (0/0), 1 = flat alpha 0.9.
+            sim.set_materials(vec![(0.0, 0.0), (0.9, 0.9)], faces);
+            let mut p = params3d_for(n, 3.0);
+            p.inject_x = 24.0;
+            p.inject_y = 24.0;
+            p.inject_z = 24.0;
+            p.inject_strength = 2.0;
+            p.inject_radius = 3.0;
+            sim.step(&p);
+            p.inject_strength = 0.0;
+            for _ in 0..300 {
+                sim.step(&p);
+            }
+            sim.energy()
+        };
+        let e_reflective = run([0; 6]);
+        let e_absorptive = run([1; 6]);
+        assert!(e_reflective > 0.0, "pulse must put energy into the field");
+        assert!(
+            e_absorptive < e_reflective,
+            "absorptive faces ({e_absorptive}) must hold less energy than reflective ({e_reflective})"
+        );
+    }
+
+    #[test]
+    fn acoustic3d_slice_from_volume_pattern() {
+        let n = 8u32;
+        let mut sim = CpuAcoustic3dSim::new(n);
+        let mut field = vec![0.0f32; (n * n * n) as usize];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    field[crate::acoustic::voxel_index(n, x, y, z)] =
+                        x as f32 + 100.0 * y as f32 + 10000.0 * z as f32;
+                }
+            }
+        }
+        sim.set_curr(&field);
+        let xy = sim.curr_slice(crate::acoustic::SlicePlane::Xy, 3);
+        assert_eq!(xy.len(), 64);
+        for v in 0..n {
+            for u in 0..n {
+                assert_eq!(
+                    xy[(v * n + u) as usize],
+                    u as f32 + 100.0 * v as f32 + 30000.0,
+                    "XY slice mismatch at ({u}, {v})"
+                );
+            }
+        }
+        // Rendering the slice produces an n x n RGBA image.
+        let mut rgba = Vec::new();
+        sim.render_slice_rgba(crate::acoustic::SlicePlane::Xz, 2, &mut rgba);
+        assert_eq!(rgba.len(), (n * n * 4) as usize);
     }
 }

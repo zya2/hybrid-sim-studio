@@ -111,6 +111,14 @@ pub fn dispatch<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::Comput
     pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
 }
 
+/// 3D dispatch for @workgroup_size(4, 4, 4) kernels (3D acoustics).
+pub fn dispatch_3d<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, n: u32) {
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[]);
+    let g = n.div_ceil(4).max(1);
+    pass.dispatch_workgroups(g, g, g);
+}
+
 /// 1D dispatch for per-particle kernels (@workgroup_size(256)).
 pub fn dispatch_1d<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, count: u32) {
     pass.set_pipeline(pipeline);

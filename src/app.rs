@@ -8,17 +8,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::acoustic::{
-    acoustic_grid_params_rect, average_band_metrics, average_metrics, boundary_filter_k,
-    energy_average_response, ir_metrics, material_presets, octave_metrics, smooth_third_octave,
-    AcousticParams, AcousticSim, BandMetrics, HistoryBuffer, IrMetrics, Material,
-    CUSTOM_MATERIAL_INDEX, HISTORY_CAP, MAX_LISTENERS,
+    acoustic3d_memory_mb, acoustic_grid_params_3d, acoustic_grid_params_rect,
+    average_band_metrics, average_metrics, boundary_filter_k, energy_average_response, ir_metrics,
+    material_presets, octave_metrics, smooth_third_octave, voxel_index, Acoustic3dParams,
+    Acoustic3dSim, AcousticGrid3d, AcousticParams, AcousticSim, BandMetrics, HistoryBuffer,
+    IrMetrics, Material, SlicePlane, CUSTOM_MATERIAL_INDEX, FACE_NAMES, GRID3D_SIZES,
+    HISTORY_CAP, MAX_LISTENERS,
 };
-use crate::cpu::{CpuAcousticSim, CpuFluidSim, CpuWaveSim};
+use crate::cpu::{CpuAcoustic3dSim, CpuAcousticSim, CpuFluidSim, CpuWaveSim};
 use crate::export::{
     response_csv, waveform_csv_multi, write_png, write_wav_multi, AnalysisMeta, ListenerExport,
 };
 use crate::fluid::{FluidParams, FluidSim};
-use crate::project::{encode_material_map, encode_obstacles, MaterialState, ProjectFile};
+use crate::project::{
+    encode_material_map, encode_obstacles, encode_voxels, MaterialState, ProjectFile,
+};
 use crate::wave::{WaveParams, WaveSim};
 
 pub const PANEL_WIDTH_POINTS: f32 = 280.0;
@@ -89,7 +93,9 @@ enum PanelTab {
 
 /// One listener's analysis results (v0.5).
 struct ListenerAnalysis {
-    pos: (u32, u32),
+    /// Display label of the listener position: "(x, y)" in 2D,
+    /// "(x, y, z)" in 3D (v0.6).
+    pos_label: String,
     broadband: IrMetrics,
     bands: Vec<BandMetrics>,
 }
@@ -116,6 +122,7 @@ struct App {
     cpu_wave: CpuWaveSim,
     cpu_fluid: CpuFluidSim,
     cpu_acoustic: CpuAcousticSim,
+    cpu_acoustic3d: CpuAcoustic3dSim,
     cpu_rgba: Vec<u8>,
 
     egui_ctx: egui::Context,
@@ -129,12 +136,17 @@ struct App {
     display_texture: wgpu::Texture,
 
     grid: u32,
+    /// Current display-texture edge length. The texture is
+    /// grid-sized for the 2D modules and grid3d-sized while the
+    /// 3D acoustic mode is active; a mismatch triggers a rebuild.
+    display_size: u32,
     /// GPU sims are created lazily / fault-isolated (see create_gpu_sims):
     /// a GPU sim that fails validation becomes None and its module falls
     /// back to the CPU solver instead of killing the whole app.
     wave: Option<WaveSim>,
     fluid: Option<FluidSim>,
     acoustic: Option<AcousticSim>,
+    acoustic3d: Option<Acoustic3dSim>,
     /// Why GPU sim creation failed, if it did. Shown in red in the panel;
     /// CPU mode remains available whenever this is set.
     gpu_error: Option<String>,
@@ -188,6 +200,33 @@ struct App {
     /// Listener positions (1..=MAX_LISTENERS). probe_pos mirrors
     /// listeners[0] for the shared probe display.
     listeners: Vec<(u32, u32)>,
+
+    // 3D acoustic state (v0.6). Axes: x = width, y = depth, z = height.
+    /// Dimension toggle: false = 2D, true = 3D.
+    acoustic_3d: bool,
+    /// 3D grid edge length (one of GRID3D_SIZES).
+    grid3d: u32,
+    /// Room depth in metres (y extent, 3D only).
+    room_depth_m: f32,
+    /// Voxel map: 0 = air, v > 0 = wall with material id v - 1.
+    voxels: Vec<u8>,
+    voxels_dirty: bool,
+    /// Room-face material ids [x-, x+, y-, y+, z-（床）, z+（天井）].
+    face_materials: [usize; 6],
+    /// Slice plane shown/edited in the central view.
+    slice_plane: SlicePlane,
+    /// Slice index along the out-of-plane axis.
+    slice_index: u32,
+    /// 3D source position in voxel coordinates.
+    source3d: (f32, f32, f32),
+    /// 3D listener positions (1..=MAX_LISTENERS).
+    listeners3d: Vec<(u32, u32, u32)>,
+    /// Out-of-plane coordinate used when placing the source or a
+    /// listener by clicking on a slice.
+    place_coord: u32,
+    /// Slice currently shown in the display texture (3D); used to
+    /// refresh the view on slice changes while paused.
+    slice_drawn: Option<(SlicePlane, u32)>,
     /// Per-listener CPU recording (GPU mode records on-device).
     acoustic_histories: Vec<HistoryBuffer>,
     acoustic_steps: u64,
@@ -454,6 +493,8 @@ impl App {
         let cpu_wave = CpuWaveSim::new(grid, grid);
         let cpu_fluid = CpuFluidSim::new(grid, grid);
         let cpu_acoustic = CpuAcousticSim::new(grid, grid);
+        let grid3d = 128u32;
+        let cpu_acoustic3d = CpuAcoustic3dSim::new(grid3d);
         crate::log::log("CPU sims created");
 
         // GPU sims are fault-isolated: if the initial backend is CPU
@@ -474,7 +515,7 @@ impl App {
             crate::log::log("GPU sim creation start (Wave)");
             crate::log::log("GPU sim creation start (Fluid)");
             crate::log::log("GPU sim creation start (Acoustic)");
-            let sims = create_gpu_sims(&device, grid, &display_view).await;
+            let sims = create_gpu_sims(&device, grid, grid3d, false, &display_view).await;
             wave = sims.wave;
             fluid = sims.fluid;
             acoustic = sims.acoustic;
@@ -616,6 +657,7 @@ impl App {
             cpu_wave,
             cpu_fluid,
             cpu_acoustic,
+            cpu_acoustic3d,
             cpu_rgba: Vec::new(),
             egui_ctx,
             egui_state,
@@ -625,9 +667,11 @@ impl App {
             view_uniform,
             display_texture,
             grid,
+            display_size: grid,
             wave,
             fluid,
             acoustic,
+            acoustic3d: None,
             gpu_error,
             obstacles: vec![0.0; (grid * grid) as usize],
             obstacles_dirty: true,
@@ -664,6 +708,18 @@ impl App {
             sine_freq_hz: 440.0,
             step_budget: 50,
             listeners: vec![(grid / 2, grid / 2)],
+            acoustic_3d: false,
+            grid3d,
+            room_depth_m: 5.0,
+            voxels: vec![0; (grid3d as usize) * (grid3d as usize) * (grid3d as usize)],
+            voxels_dirty: true,
+            face_materials: [0; 6],
+            slice_plane: SlicePlane::Xy,
+            slice_index: grid3d / 2,
+            source3d: (grid3d as f32 * 0.25, grid3d as f32 * 0.5, grid3d as f32 * 0.5),
+            listeners3d: vec![(grid3d / 2, grid3d / 2, grid3d / 2)],
+            place_coord: grid3d / 2,
+            slice_drawn: None,
             acoustic_histories: vec![HistoryBuffer::new(HISTORY_CAP)],
             acoustic_steps: 0,
             acoustic_sim_time: 0.0,
@@ -704,53 +760,69 @@ impl App {
         }
     }
 
-    fn rebuild_grid(&mut self, grid: u32) {
-        self.grid = grid;
-        self.display_texture = create_display_texture(&self.device, grid);
+    /// Edge length the display texture must have right now: the 2D
+    /// grid, or the 3D grid while the 3D acoustic mode is active.
+    fn display_n(&self) -> u32 {
+        if self.module == Module::Acoustic && self.acoustic_3d {
+            self.grid3d
+        } else {
+            self.grid
+        }
+    }
+
+    /// Recreate the display texture (at display_n), the render bind
+    /// group, and the GPU sims against it. Called whenever the
+    /// required display size changes (grid, grid3d, dimension or
+    /// module switch into/out of 3D acoustics). Field state is not
+    /// carried over, same as a grid rebuild.
+    fn rebuild_display(&mut self) {
+        let n = self.display_n();
+        self.display_size = n;
+        self.display_texture = create_display_texture(&self.device, n);
         let view = self.display_texture.create_view(&Default::default());
         // GPU sims are only recreated when the GPU backend is active; in
         // CPU mode they are created lazily on the first switch to GPU.
         self.wave = None;
         self.fluid = None;
         self.acoustic = None;
+        self.acoustic3d = None;
         if self.backend == Backend::Gpu {
-            crate::log::log(&format!("rebuild_grid {grid}: GPU sim creation start"));
-            let sims = create_gpu_sims_blocking(&self.device, grid, &view);
+            crate::log::log(&format!("rebuild_display {n}: GPU sim creation start"));
+            let sims = create_gpu_sims_blocking(
+                &self.device,
+                self.grid,
+                self.grid3d,
+                self.acoustic_3d,
+                &view,
+            );
             self.wave = sims.wave;
             self.fluid = sims.fluid;
             self.acoustic = sims.acoustic;
+            self.acoustic3d = sims.acoustic3d;
             crate::log::log(&format!(
-                "rebuild_grid {grid}: GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
+                "rebuild_display {n}: GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} error={:?}",
                 self.wave.is_some(),
                 self.fluid.is_some(),
                 self.acoustic.is_some(),
+                self.acoustic3d.is_some(),
                 sims.error
             ));
             if sims.error.is_some() {
                 self.gpu_error = sims.error;
                 if !self.gpu_sims_any() {
                     self.backend = Backend::Cpu;
-                    crate::log::log("rebuild_grid: GPU sims unavailable; falling back to CPU backend");
+                    crate::log::log("rebuild_display: GPU sims unavailable; falling back to CPU backend");
                 }
             } else {
                 self.gpu_error = None;
             }
         }
-        self.cpu_wave = CpuWaveSim::new(grid, grid);
-        self.cpu_fluid = CpuFluidSim::new(grid, grid);
-        self.cpu_acoustic = CpuAcousticSim::new(grid, grid);
-        self.listeners = vec![(grid / 2, grid / 2)];
-        self.acoustic_histories = vec![HistoryBuffer::new(HISTORY_CAP)];
-        self.reset_acoustic_state();
-        self.cpu_rgba = Vec::new();
-        self.obstacles = vec![0.0; (grid * grid) as usize];
         self.obstacles_dirty = true;
-        self.material_map = vec![0; (grid * grid) as usize];
         self.materials_dirty = true;
+        self.voxels_dirty = true;
         self.particles_reset = true;
-        self.probe_pos = (grid / 2, grid / 2);
-        self.source_pos = (grid as f32 * 0.25, grid as f32 * 0.5);
-        self.probe_history.clear();
+        self.slice_drawn = None;
+        self.cpu_rgba = Vec::new();
         // Rebuild render bind group against the new display texture.
         // (Sampler and uniform are re-created identically to App::new.)
         let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -778,10 +850,47 @@ impl App {
                 },
             ],
         });
+        self.reset_requested = true;
+    }
+
+    fn rebuild_grid(&mut self, grid: u32) {
+        self.grid = grid;
+        self.cpu_wave = CpuWaveSim::new(grid, grid);
+        self.cpu_fluid = CpuFluidSim::new(grid, grid);
+        self.cpu_acoustic = CpuAcousticSim::new(grid, grid);
+        self.listeners = vec![(grid / 2, grid / 2)];
+        self.acoustic_histories = vec![HistoryBuffer::new(HISTORY_CAP)];
+        self.reset_acoustic_state();
+        self.obstacles = vec![0.0; (grid * grid) as usize];
+        self.material_map = vec![0; (grid * grid) as usize];
+        self.probe_pos = (grid / 2, grid / 2);
+        self.source_pos = (grid as f32 * 0.25, grid as f32 * 0.5);
+        self.probe_history.clear();
+        self.rebuild_display();
+    }
+
+    /// Reset the 3D geometry/placement state for the current
+    /// grid3d (empty volume, centred source/listener/slice).
+    fn reset_3d_state(&mut self) {
+        let n = self.grid3d;
+        self.cpu_acoustic3d = CpuAcoustic3dSim::new(n);
+        self.voxels = vec![0; (n as usize) * (n as usize) * (n as usize)];
+        self.voxels_dirty = true;
+        self.materials_dirty = true;
+        self.slice_index = n / 2;
+        self.place_coord = n / 2;
+        self.source3d = (n as f32 * 0.25, n as f32 * 0.5, n as f32 * 0.5);
+        self.listeners3d = vec![(n / 2, n / 2, n / 2)];
+        self.acoustic_histories = vec![HistoryBuffer::new(HISTORY_CAP)];
+        self.reset_acoustic_state();
+        self.reset_requested = true;
     }
 
     fn gpu_sims_any(&self) -> bool {
-        self.wave.is_some() || self.fluid.is_some() || self.acoustic.is_some()
+        self.wave.is_some()
+            || self.fluid.is_some()
+            || self.acoustic.is_some()
+            || self.acoustic3d.is_some()
     }
 
     /// Clear all acoustic run state (history, clocks, analysis).
@@ -811,21 +920,52 @@ impl App {
             .collect()
     }
 
-    /// Keep acoustic_histories parallel to listeners and probe_pos
-    /// mirrored to listeners[0].
+    /// Keep acoustic_histories parallel to the active listener
+    /// list (2D or 3D) and probe_pos mirrored to listener 0.
     fn sync_listeners(&mut self) {
-        while self.acoustic_histories.len() < self.listeners.len() {
+        let count = if self.acoustic_3d {
+            self.listeners3d.len()
+        } else {
+            self.listeners.len()
+        };
+        while self.acoustic_histories.len() < count {
             self.acoustic_histories.push(HistoryBuffer::new(HISTORY_CAP));
         }
-        self.acoustic_histories.truncate(self.listeners.len());
-        if let Some(&(x, y)) = self.listeners.first() {
+        self.acoustic_histories.truncate(count);
+        if self.acoustic_3d {
+            if let Some(&(x, y, _)) = self.listeners3d.first() {
+                self.probe_pos = (x, y);
+            }
+        } else if let Some(&(x, y)) = self.listeners.first() {
             self.probe_pos = (x, y);
         }
     }
 
-    /// Physical grid parameters for the current acoustic settings.
+    /// Physical grid parameters for the current 2D acoustic settings.
     fn acoustic_grid(&self) -> crate::acoustic::AcousticGrid {
         acoustic_grid_params_rect(self.room_width_m, self.room_height_m, self.grid)
+    }
+
+    /// Physical grid parameters for the current 3D acoustic settings.
+    fn acoustic_grid3d(&self) -> AcousticGrid3d {
+        acoustic_grid_params_3d(
+            self.room_width_m,
+            self.room_depth_m,
+            self.room_height_m,
+            self.grid3d,
+        )
+    }
+
+    /// (dt, sample_rate, f_max) of the active acoustic dimension —
+    /// the timing the analysis and exports must use.
+    fn acoustic_timing(&self) -> (f32, f32, f32) {
+        if self.acoustic_3d {
+            let g = self.acoustic_grid3d();
+            (g.dt_s, g.sample_rate_hz, g.f_max_hz)
+        } else {
+            let g = self.acoustic_grid();
+            (g.dt_s, g.sample_rate_hz, g.f_max_hz)
+        }
     }
 
     /// "解析を実行" action: gather every listener's recorded
@@ -833,23 +973,48 @@ impl App {
     /// on demand), then compute the energy-averaged FFT response
     /// and the ISO 3382 metrics per listener + spatial average.
     fn run_analysis(&mut self) {
-        let ag = self.acoustic_grid();
-        let fs = ag.sample_rate_hz;
-        let gpu_history = self.backend == Backend::Gpu && self.acoustic.is_some();
-        let signals: Vec<Vec<f32>> = if gpu_history {
-            match self.acoustic.as_ref() {
-                Some(ac) => (0..self.listeners.len())
-                    .map(|i| ac.read_history(&self.device, &self.queue, i, self.acoustic_steps))
-                    .collect(),
-                None => Vec::new(),
-            }
+        let (_dt, fs, f_max) = self.acoustic_timing();
+        // Gather the recorded signals of the active dimension.
+        let (signals, labels): (Vec<Vec<f32>>, Vec<String>) = if self.acoustic_3d {
+            let labels: Vec<String> = self
+                .listeners3d
+                .iter()
+                .map(|&(x, y, z)| format!("({x}, {y}, {z})"))
+                .collect();
+            let signals = if self.backend == Backend::Gpu && self.acoustic3d.is_some() {
+                match self.acoustic3d.as_ref() {
+                    Some(ac) => (0..self.listeners3d.len())
+                        .map(|i| ac.read_history(&self.device, &self.queue, i, self.acoustic_steps))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else {
+                self.acoustic_histories.iter().map(|h| h.ordered()).collect()
+            };
+            (signals, labels)
         } else {
-            self.acoustic_histories.iter().map(|h| h.ordered()).collect()
+            let labels: Vec<String> = self
+                .listeners
+                .iter()
+                .map(|&(x, y)| format!("({x}, {y})"))
+                .collect();
+            let signals = if self.backend == Backend::Gpu && self.acoustic.is_some() {
+                match self.acoustic.as_ref() {
+                    Some(ac) => (0..self.listeners.len())
+                        .map(|i| ac.read_history(&self.device, &self.queue, i, self.acoustic_steps))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            } else {
+                self.acoustic_histories.iter().map(|h| h.ordered()).collect()
+            };
+            (signals, labels)
         };
         crate::log::log(&format!(
-            "acoustic analysis: {} listener(s), {} samples at {fs:.1} Hz (gpu_history={gpu_history})",
+            "acoustic analysis: {} listener(s), {} samples at {fs:.1} Hz (3d={})",
             signals.len(),
-            signals.first().map(|s| s.len()).unwrap_or(0)
+            signals.first().map(|s| s.len()).unwrap_or(0),
+            self.acoustic_3d
         ));
         self.analysis_signals = signals.clone();
         if signals.first().map(|s| s.len()).unwrap_or(0) < 64 {
@@ -861,14 +1026,14 @@ impl App {
             return;
         }
         let refs: Vec<&[f32]> = signals.iter().map(|s| s.as_slice()).collect();
-        self.freq_points = energy_average_response(&refs, fs, 20.0, ag.f_max_hz, 240);
+        self.freq_points = energy_average_response(&refs, fs, 20.0, f_max, 240);
         self.listener_analyses = signals
             .iter()
             .enumerate()
             .map(|(i, sig)| ListenerAnalysis {
-                pos: self.listeners.get(i).copied().unwrap_or((0, 0)),
+                pos_label: labels.get(i).cloned().unwrap_or_default(),
                 broadband: ir_metrics(sig, fs),
-                bands: octave_metrics(sig, fs, ag.f_max_hz),
+                bands: octave_metrics(sig, fs, f_max),
             })
             .collect();
         let broads: Vec<IrMetrics> = self.listener_analyses.iter().map(|a| a.broadband).collect();
@@ -891,6 +1056,61 @@ impl App {
     }
 
     fn export_meta(&self) -> AnalysisMeta {
+        if self.acoustic_3d {
+            let g = self.acoustic_grid3d();
+            // Face materials summary: "床: カーペット, ..." in face order.
+            let faces: Vec<String> = FACE_NAMES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let m = self
+                        .materials
+                        .get(self.face_materials[i])
+                        .map(|m| m.name.as_str())
+                        .unwrap_or("?");
+                    format!("{name}: {m}")
+                })
+                .collect();
+            // Wall material usage summary over the voxel map.
+            let mut counts = vec![0usize; self.materials.len()];
+            for &v in &self.voxels {
+                if v > 0 {
+                    let id = (v - 1) as usize;
+                    if id < counts.len() {
+                        counts[id] += 1;
+                    }
+                }
+            }
+            let summary: Vec<String> = counts
+                .iter()
+                .enumerate()
+                .filter(|(_, &c)| c > 0)
+                .map(|(id, c)| format!("{}: {} voxels", self.materials[id].name, c))
+                .collect();
+            return AnalysisMeta {
+                room_width_m: self.room_width_m,
+                room_height_m: self.room_height_m,
+                grid: self.grid3d,
+                dx_m: g.dx_m,
+                dy_m: g.dy_m,
+                dt_s: g.dt_s,
+                f_max_hz: g.f_max_hz,
+                outer_material: String::new(),
+                materials_summary: if summary.is_empty() {
+                    "(no walls)".to_string()
+                } else {
+                    summary.join(", ")
+                },
+                source_cell: (self.source3d.0, self.source3d.1),
+                listener_cells: self.listeners3d.iter().map(|&(x, y, _)| (x, y)).collect(),
+                dimension_3d: true,
+                room_depth_m: self.room_depth_m,
+                dz_m: g.dz_m,
+                face_materials: faces.join(", "),
+                source_cell3d: self.source3d,
+                listener_cells3d: self.listeners3d.clone(),
+            };
+        }
         let ag = self.acoustic_grid();
         let outer = self
             .materials
@@ -934,6 +1154,12 @@ impl App {
             },
             source_cell: self.source_pos,
             listener_cells: self.listeners.clone(),
+            dimension_3d: false,
+            room_depth_m: 0.0,
+            dz_m: 0.0,
+            face_materials: String::new(),
+            source_cell3d: (0.0, 0.0, 0.0),
+            listener_cells3d: Vec::new(),
         }
     }
 
@@ -1025,6 +1251,20 @@ impl App {
                     .collect(),
                 outer_material: self.outer_material,
                 material_map_b64: encode_material_map(&self.material_map),
+                dimension: if self.acoustic_3d { "3d" } else { "2d" }.to_string(),
+                room_depth_m: self.room_depth_m,
+                grid3d: self.grid3d,
+                voxels_rle_b64: encode_voxels(&self.voxels),
+                face_materials: self.face_materials.to_vec(),
+                source_pos3d: [self.source3d.0, self.source3d.1, self.source3d.2],
+                listeners3d: self.listeners3d.iter().map(|&(x, y, z)| [x, y, z]).collect(),
+                slice_plane: match self.slice_plane {
+                    SlicePlane::Xy => "xy",
+                    SlicePlane::Xz => "xz",
+                    SlicePlane::Yz => "yz",
+                }
+                .to_string(),
+                slice_index: self.slice_index,
             },
             obstacles_b64: encode_obstacles(&self.obstacles),
         }
@@ -1109,6 +1349,49 @@ impl App {
             self.material_map = map;
         }
         self.materials_dirty = true;
+        // 3D state (v3; v1/v2 files arrive as dimension "2d").
+        self.acoustic_3d = p.acoustic.dimension == "3d";
+        self.room_depth_m = p.acoustic.room_depth_m;
+        if GRID3D_SIZES.contains(&p.acoustic.grid3d) && p.acoustic.grid3d != self.grid3d {
+            self.grid3d = p.acoustic.grid3d;
+            self.cpu_acoustic3d = CpuAcoustic3dSim::new(self.grid3d);
+        }
+        let n3 = self.grid3d;
+        let voxels = p.voxels().unwrap_or_default();
+        if voxels.len() == (n3 as usize) * (n3 as usize) * (n3 as usize) {
+            self.voxels = voxels;
+        } else {
+            self.voxels = vec![0; (n3 as usize) * (n3 as usize) * (n3 as usize)];
+        }
+        self.voxels_dirty = true;
+        if p.acoustic.face_materials.len() == 6 {
+            let last = self.materials.len().saturating_sub(1);
+            for (i, &f) in p.acoustic.face_materials.iter().enumerate() {
+                self.face_materials[i] = f.min(last);
+            }
+        }
+        self.source3d = (
+            p.acoustic.source_pos3d[0].clamp(0.0, n3 as f32 - 1.0),
+            p.acoustic.source_pos3d[1].clamp(0.0, n3 as f32 - 1.0),
+            p.acoustic.source_pos3d[2].clamp(0.0, n3 as f32 - 1.0),
+        );
+        self.listeners3d = p
+            .acoustic
+            .listeners3d
+            .iter()
+            .map(|&[x, y, z]| (x.min(n3 - 1), y.min(n3 - 1), z.min(n3 - 1)))
+            .collect();
+        if self.listeners3d.is_empty() {
+            self.listeners3d = vec![(n3 / 2, n3 / 2, n3 / 2)];
+        }
+        self.slice_plane = match p.acoustic.slice_plane.as_str() {
+            "xz" => SlicePlane::Xz,
+            "yz" => SlicePlane::Yz,
+            _ => SlicePlane::Xy,
+        };
+        self.slice_index = p.acoustic.slice_index.min(n3 - 1);
+        self.place_coord = self.slice_index;
+        self.sync_listeners();
         let mode = match p.backend.as_str() {
             "gpu" => ComputeMode::Gpu,
             "cpu" => ComputeMode::Cpu,
@@ -1208,7 +1491,7 @@ impl App {
         else {
             return;
         };
-        let fs = self.acoustic_grid().sample_rate_hz;
+        let fs = self.acoustic_timing().1;
         let refs: Vec<&[f32]> = self.analysis_signals.iter().map(|s| s.as_slice()).collect();
         match write_wav_multi(&path, &refs, fs) {
             Ok(()) => {
@@ -1237,7 +1520,7 @@ impl App {
             return;
         };
         let refs: Vec<&[f32]> = self.analysis_signals.iter().map(|s| s.as_slice()).collect();
-        let csv = waveform_csv_multi(&refs, self.acoustic_grid().dt_s);
+        let csv = waveform_csv_multi(&refs, self.acoustic_timing().0);
         match std::fs::write(&path, csv) {
             Ok(()) => self.status_msg = format!("波形CSVを書き出しました: {}", path.display()),
             Err(e) => self.status_msg = format!("書き出しに失敗しました: {e}"),
@@ -1256,7 +1539,7 @@ impl App {
             return;
         };
         match self.capture_display_rgba() {
-            Some(rgba) => match write_png(&path, &rgba, self.grid, self.grid) {
+            Some(rgba) => match write_png(&path, &rgba, self.display_size, self.display_size) {
                 Ok(()) => self.status_msg = format!("PNGを保存しました: {}", path.display()),
                 Err(e) => self.status_msg = e,
             },
@@ -1267,7 +1550,7 @@ impl App {
     /// Copy the display texture into a CPU RGBA buffer (padding of the
     /// wgpu row pitch stripped). Blocks on the map; user-triggered only.
     fn capture_display_rgba(&self) -> Option<Vec<u8>> {
-        let g = self.grid;
+        let g = self.display_size;
         let row_bytes = g * 4;
         // wgpu requires bytes_per_row to be a multiple of 256.
         let padded_row = row_bytes.div_ceil(256) * 256;
@@ -1353,11 +1636,20 @@ impl App {
         // not exist yet. Create them now; on failure stay on CPU and keep
         // the error visible in the panel.
         if backend == Backend::Gpu
-            && (self.wave.is_none() || self.fluid.is_none() || self.acoustic.is_none())
+            && (self.wave.is_none()
+                || self.fluid.is_none()
+                || self.acoustic.is_none()
+                || (self.acoustic_3d && self.acoustic3d.is_none()))
         {
             crate::log::log("apply_mode: lazy GPU sim creation start");
             let view = self.display_texture.create_view(&Default::default());
-            let sims = create_gpu_sims_blocking(&self.device, self.grid, &view);
+            let sims = create_gpu_sims_blocking(
+                &self.device,
+                self.grid,
+                self.grid3d,
+                self.acoustic_3d,
+                &view,
+            );
             if sims.wave.is_some() {
                 self.wave = sims.wave;
             }
@@ -1367,16 +1659,21 @@ impl App {
             if sims.acoustic.is_some() {
                 self.acoustic = sims.acoustic;
             }
+            if sims.acoustic3d.is_some() {
+                self.acoustic3d = sims.acoustic3d;
+            }
             crate::log::log(&format!(
-                "apply_mode: lazy GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
+                "apply_mode: lazy GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} error={:?}",
                 self.wave.is_some(),
                 self.fluid.is_some(),
                 self.acoustic.is_some(),
+                self.acoustic3d.is_some(),
                 sims.error
             ));
             // Fresh GPU sims need the current obstacles/materials.
             self.obstacles_dirty = true;
             self.materials_dirty = true;
+            self.voxels_dirty = true;
             self.particles_reset = true;
             match sims.error {
                 Some(e) => {
@@ -1393,6 +1690,7 @@ impl App {
             self.cpu_wave.clear();
             self.cpu_fluid.clear();
             self.cpu_acoustic.clear();
+            self.cpu_acoustic3d.clear();
             self.reset_acoustic_state();
             self.reset_requested = true;
             self.probe_history.clear();
@@ -1407,8 +1705,19 @@ impl App {
             Module::Fluid => self
                 .cpu_fluid
                 .render_rgba(&mut self.cpu_rgba, self.particles_on, self.particle_color_speed),
-            Module::Acoustic => self.cpu_acoustic.render_rgba(&mut self.cpu_rgba),
+            Module::Acoustic => {
+                if self.acoustic_3d {
+                    self.cpu_acoustic3d.render_slice_rgba(
+                        self.slice_plane,
+                        self.slice_index,
+                        &mut self.cpu_rgba,
+                    );
+                } else {
+                    self.cpu_acoustic.render_rgba(&mut self.cpu_rgba);
+                }
+            }
         }
+        let n = self.display_size;
         self.queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &self.display_texture,
@@ -1419,12 +1728,12 @@ impl App {
             &self.cpu_rgba,
             wgpu::ImageDataLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * self.grid),
-                rows_per_image: Some(self.grid),
+                bytes_per_row: Some(4 * n),
+                rows_per_image: Some(n),
             },
             wgpu::Extent3d {
-                width: self.grid,
-                height: self.grid,
+                width: n,
+                height: n,
                 depth_or_array_layers: 1,
             },
         );
@@ -1438,7 +1747,9 @@ impl App {
         }
     }
 
-    /// Map physical mouse position to grid coordinates, or None if over panel.
+    /// Map physical mouse position to display-grid coordinates, or
+    /// None if over panel. In 3D acoustic mode these are slice
+    /// (u, v) coordinates on the current slice plane.
     fn mouse_to_grid(&self, window: &winit::window::Window) -> Option<(f32, f32)> {
         let scale = window.scale_factor() as f32;
         let panel_px = PANEL_WIDTH_POINTS * scale;
@@ -1448,8 +1759,9 @@ impl App {
         if mx < panel_px || mx >= w || my < 0.0 || my >= h {
             return None;
         }
-        let gx = (mx - panel_px) / (w - panel_px) * (self.grid as f32 - 1.0);
-        let gy = my / h * (self.grid as f32 - 1.0);
+        let n = self.display_n() as f32;
+        let gx = (mx - panel_px) / (w - panel_px) * (n - 1.0);
+        let gy = my / h * (n - 1.0);
         Some((gx, gy))
     }
 
@@ -1511,6 +1823,90 @@ impl App {
         self.rasterise_segment(x0, y1, x0, y0, value);
     }
 
+    /// 3D wall painting on the current slice (v0.6): stamp a disc
+    /// in slice (u, v) coordinates at slice_index. Painting assigns
+    /// the selected material (stored as material id + 1); erasing
+    /// clears to air.
+    fn rasterise_voxel(&mut self, gu: f32, gv: f32, value: f32) {
+        let r = self.brush_radius;
+        let n = self.grid3d as i32;
+        let u0 = (gu - r).floor() as i32;
+        let u1 = (gu + r).ceil() as i32;
+        let v0 = (gv - r).floor() as i32;
+        let v1 = (gv + r).ceil() as i32;
+        let byte = if value > 0.5 {
+            self.selected_material as u8 + 1
+        } else {
+            0
+        };
+        for v in v0..=v1 {
+            for u in u0..=u1 {
+                if u < 0 || v < 0 || u >= n || v >= n {
+                    continue;
+                }
+                let du = u as f32 - gu;
+                let dv = v as f32 - gv;
+                if du * du + dv * dv <= r * r {
+                    let (x, y, z) = self
+                        .slice_plane
+                        .to_xyz(u as u32, v as u32, self.slice_index);
+                    let i = voxel_index(self.grid3d, x, y, z);
+                    self.voxels[i] = byte;
+                }
+            }
+        }
+        self.voxels_dirty = true;
+    }
+
+    /// Stamp voxel discs along a slice-space segment (Line tool, 3D).
+    fn rasterise_voxel_segment(&mut self, u0: f32, v0: f32, u1: f32, v1: f32, value: f32) {
+        let dist = ((u1 - u0).powi(2) + (v1 - v0).powi(2)).sqrt();
+        let step = (self.brush_radius * 0.5).max(0.5);
+        let steps = (dist / step).ceil() as u32;
+        for i in 0..=steps {
+            let t = if steps == 0 {
+                0.0
+            } else {
+                i as f32 / steps as f32
+            };
+            self.rasterise_voxel(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t, value);
+        }
+    }
+
+    /// Stamp a rectangle outline in slice space (Rect tool, 3D).
+    fn rasterise_voxel_rect_outline(&mut self, a: (f32, f32), b: (f32, f32), value: f32) {
+        let (u0, v0) = a;
+        let (u1, v1) = b;
+        self.rasterise_voxel_segment(u0, v0, u1, v0, value);
+        self.rasterise_voxel_segment(u1, v0, u1, v1, value);
+        self.rasterise_voxel_segment(u1, v1, u0, v1, value);
+        self.rasterise_voxel_segment(u0, v1, u0, v0, value);
+    }
+
+    /// "2D配置を押し出す": resample the 2D obstacle layout onto
+    /// the 3D XY plane (nearest neighbour) and extrude it through
+    /// the full height (z), keeping each wall's 2D material.
+    fn extrude_2d_to_3d(&mut self) {
+        let n = self.grid3d;
+        let g = self.grid;
+        for y in 0..n {
+            let sy = (y * g / n).min(g - 1);
+            for x in 0..n {
+                let sx = (x * g / n).min(g - 1);
+                let si = (sy * g + sx) as usize;
+                if self.obstacles[si] > 0.5 {
+                    let byte = self.material_map[si] + 1;
+                    for z in 0..n {
+                        let i = voxel_index(n, x, y, z);
+                        self.voxels[i] = byte;
+                    }
+                }
+            }
+        }
+        self.voxels_dirty = true;
+        self.status_msg = "2Dの壁配置を3Dに押し出しました".to_string();
+    }
+
     fn poll_probe(&mut self) {
         if let Some(rx) = &self.probe_pending {
             if rx.try_recv().is_ok() {
@@ -1557,19 +1953,43 @@ impl App {
             // listeners invalidates the recording, so the run resets.
             if self.module == Module::Acoustic && self.brush == Brush::Probe {
                 if let Some((gx, gy)) = grid_pos {
-                    let pos = (gx as u32, gy as u32);
-                    if !self.listeners.contains(&pos) {
-                        if self.listeners.len() < MAX_LISTENERS {
-                            self.listeners.push(pos);
-                            self.sync_listeners();
-                            self.reset_requested = true;
-                            self.status_msg = format!(
-                                "リスナー {} を追加しました（記録はリセットされます）",
-                                self.listeners.len()
-                            );
-                        } else {
-                            self.status_msg =
-                                format!("リスナーは最大 {} 個までです", MAX_LISTENERS);
+                    if self.acoustic_3d {
+                        // Slice click sets (u, v); the out-of-plane
+                        // coordinate comes from place_coord.
+                        let pos = self.slice_plane.to_xyz(
+                            gx as u32,
+                            gy as u32,
+                            self.place_coord.min(self.grid3d - 1),
+                        );
+                        if !self.listeners3d.contains(&pos) {
+                            if self.listeners3d.len() < MAX_LISTENERS {
+                                self.listeners3d.push(pos);
+                                self.sync_listeners();
+                                self.reset_requested = true;
+                                self.status_msg = format!(
+                                    "リスナー {} を追加しました（記録はリセットされます）",
+                                    self.listeners3d.len()
+                                );
+                            } else {
+                                self.status_msg =
+                                    format!("リスナーは最大 {} 個までです", MAX_LISTENERS);
+                            }
+                        }
+                    } else {
+                        let pos = (gx as u32, gy as u32);
+                        if !self.listeners.contains(&pos) {
+                            if self.listeners.len() < MAX_LISTENERS {
+                                self.listeners.push(pos);
+                                self.sync_listeners();
+                                self.reset_requested = true;
+                                self.status_msg = format!(
+                                    "リスナー {} を追加しました（記録はリセットされます）",
+                                    self.listeners.len()
+                                );
+                            } else {
+                                self.status_msg =
+                                    format!("リスナーは最大 {} 個までです", MAX_LISTENERS);
+                            }
                         }
                     }
                 }
@@ -1588,13 +2008,18 @@ impl App {
                 self.drag_last = grid_pos;
             }
         }
+        let in_3d = self.module == Module::Acoustic && self.acoustic_3d;
         if !self.mouse_down && self.prev_mouse_down {
             // Release edge: the Rect tool commits its outline now.
             if self.wall_tool == WallTool::Rect {
                 if let (Some(v), Some(a), Some(b)) =
                     (wall_value, self.drag_start, self.drag_last)
                 {
-                    self.rasterise_rect_outline(a, b, v);
+                    if in_3d {
+                        self.rasterise_voxel_rect_outline(a, b, v);
+                    } else {
+                        self.rasterise_rect_outline(a, b, v);
+                    }
                 }
             }
             self.drag_start = None;
@@ -1606,10 +2031,20 @@ impl App {
                     Brush::Obstacle | Brush::Erase => {
                         let v = wall_value.unwrap_or(1.0);
                         match self.wall_tool {
-                            WallTool::Point => self.rasterise_obstacle(gx, gy, v),
+                            WallTool::Point => {
+                                if in_3d {
+                                    self.rasterise_voxel(gx, gy, v);
+                                } else {
+                                    self.rasterise_obstacle(gx, gy, v);
+                                }
+                            }
                             WallTool::Line => {
                                 let (px, py) = self.prev_grid_pos.unwrap_or((gx, gy));
-                                self.rasterise_segment(px, py, gx, gy, v);
+                                if in_3d {
+                                    self.rasterise_voxel_segment(px, py, gx, gy, v);
+                                } else {
+                                    self.rasterise_segment(px, py, gx, gy, v);
+                                }
                             }
                             WallTool::Rect => {
                                 // Committed on release; just track the corner.
@@ -1625,7 +2060,19 @@ impl App {
                         }
                     }
                     Brush::Inject => {
-                        self.source_pos = (gx, gy);
+                        if in_3d {
+                            // Slice click sets the in-plane source
+                            // coordinates; the out-of-plane one is
+                            // the place_coord slider.
+                            let (x, y, z) = self.slice_plane.to_xyz(
+                                gx as u32,
+                                gy as u32,
+                                self.place_coord.min(self.grid3d - 1),
+                            );
+                            self.source3d = (x as f32, y as f32, z as f32);
+                        } else {
+                            self.source_pos = (gx, gy);
+                        }
                     }
                 }
             }
@@ -1635,6 +2082,9 @@ impl App {
         let module_before = self.module;
         let room_width_before = self.room_width_m;
         let room_height_before = self.room_height_m;
+        let room_depth_before = self.room_depth_m;
+        let dimension_before = self.acoustic_3d;
+        let grid3d_before = self.grid3d;
         let raw_input = self.egui_state.take_egui_input(window);
         let mut new_grid: Option<u32> = None;
         let mut new_mode: Option<ComputeMode> = None;
@@ -1650,6 +2100,7 @@ impl App {
         let mut store_ref_req = false;
         let mut clear_ref_req = false;
         let mut clear_walls_req = false;
+        let mut extrude_req = false;
         let mut remove_listener_req: Option<usize> = None;
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run(raw_input, |ctx| {
@@ -1748,22 +2199,53 @@ impl App {
                                     }
                                 });
 
-                                ui.label("グリッド解像度");
-                                let mut g = self.grid;
-                                egui::ComboBox::from_id_source("grid")
-                                    .selected_text(format!("{g} x {g}"))
-                                    .show_ui(ui, |ui| {
-                                        for v in [128u32, 256, 512, 1024] {
-                                            let label = if v == 1024 {
-                                                format!("{v} x {v} (GPU推奨)")
-                                            } else {
-                                                format!("{v} x {v}")
-                                            };
-                                            ui.selectable_value(&mut g, v, label);
-                                        }
-                                    });
-                                if g != self.grid {
-                                    new_grid = Some(g);
+                                if self.module == Module::Acoustic && self.acoustic_3d {
+                                    ui.label("グリッド解像度 (3D)");
+                                    let mut g3 = self.grid3d;
+                                    egui::ComboBox::from_id_source("grid3d")
+                                        .selected_text(format!("{g3}^3"))
+                                        .show_ui(ui, |ui| {
+                                            for v in GRID3D_SIZES {
+                                                ui.selectable_value(
+                                                    &mut g3,
+                                                    v,
+                                                    format!("{v} x {v} x {v}"),
+                                                );
+                                            }
+                                        });
+                                    if g3 != self.grid3d {
+                                        self.grid3d = g3;
+                                    }
+                                    let g = self.acoustic_grid3d();
+                                    ui.label(format!(
+                                        "セル数: {} / 推定メモリ: 約 {:.0} MB",
+                                        g.cells,
+                                        acoustic3d_memory_mb(self.grid3d)
+                                    ));
+                                    if self.backend == Backend::Cpu && self.grid3d >= 192 {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 165, 0),
+                                            "警告: CPU計算で 192^3 以上は非常に遅くなります（GPU推奨）",
+                                        );
+                                    }
+                                } else {
+                                    ui.label("グリッド解像度");
+                                    let mut g = self.grid;
+                                    egui::ComboBox::from_id_source("grid")
+                                        .selected_text(format!("{g} x {g}"))
+                                        .show_ui(ui, |ui| {
+                                            for v in [128u32, 256, 512, 1024] {
+                                                let label = if v == 1024 {
+                                                    format!("{v} x {v} (GPU推奨)")
+                                                } else {
+                                                    format!("{v} x {v}")
+                                                };
+                                                ui.selectable_value(&mut g, v, label);
+                                            }
+                                        });
+                                    if g != self.grid {
+                                        new_grid = Some(g);
+                                    }
                                 }
 
                                 ui.label("品質プリセット");
@@ -1852,8 +2334,18 @@ impl App {
                                         ui.label("ドラッグで煙と力を注入します（注入ブラシ）");
                                     }
                                     Module::Acoustic => {
-                                        ui.label("Acoustic の計算設定は「音源・リスナー」タブにあります");
-                                        ui.label("部屋の寸法・音源・リスナー・ステップ予算はそちらで設定してください");
+                                        ui.label("次元");
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(&mut self.acoustic_3d, false, "2D");
+                                            ui.selectable_value(&mut self.acoustic_3d, true, "3D");
+                                        });
+                                        if self.acoustic_3d {
+                                            ui.label("3D: 部屋の幅×奥行き×高さ、6面の材料、スライス表示で編集します");
+                                            ui.label("部屋の寸法・音源・リスナーは「音源・リスナー」タブ、面材料とスライスは「編集」タブです");
+                                        } else {
+                                            ui.label("Acoustic の計算設定は「音源・リスナー」タブにあります");
+                                            ui.label("部屋の寸法・音源・リスナー・ステップ予算はそちらで設定してください");
+                                        }
                                     }
                                 }
 
@@ -1901,6 +2393,58 @@ impl App {
                                     clear_walls_req = true;
                                 }
 
+                                if self.module == Module::Acoustic && self.acoustic_3d {
+                                    ui.separator();
+                                    ui.label("3D 表示スライス");
+                                    ui.horizontal(|ui| {
+                                        ui.label("平面");
+                                        ui.selectable_value(&mut self.slice_plane, SlicePlane::Xy, "XY (平面図)");
+                                        ui.selectable_value(&mut self.slice_plane, SlicePlane::Xz, "XZ (正面)");
+                                        ui.selectable_value(&mut self.slice_plane, SlicePlane::Yz, "YZ (側面)");
+                                    });
+                                    let n3 = self.grid3d;
+                                    if self.slice_index >= n3 {
+                                        self.slice_index = n3 - 1;
+                                    }
+                                    ui.add(
+                                        egui::Slider::new(&mut self.slice_index, 0..=(n3 - 1))
+                                            .text(format!("スライス位置 ({})", self.slice_plane.out_axis_name())),
+                                    );
+                                    ui.label("壁ブラシはこのスライス上に描きます");
+                                    if ui
+                                        .button("2D配置を押し出す")
+                                        .on_hover_text("2Dモードの壁配置をXY平面に写して高さ方向へ押し出します")
+                                        .clicked()
+                                    {
+                                        extrude_req = true;
+                                    }
+                                    ui.separator();
+                                    ui.label("部屋の6面の材料");
+                                    let face_names: Vec<String> =
+                                        self.materials.iter().map(|m| m.name.clone()).collect();
+                                    for f in 0..6 {
+                                        ui.horizontal(|ui| {
+                                            ui.label(FACE_NAMES[f]);
+                                            let cur = face_names
+                                                .get(self.face_materials[f])
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            egui::ComboBox::from_id_source(format!("face_material_{f}"))
+                                                .selected_text(cur)
+                                                .show_ui(ui, |ui| {
+                                                    for (i, name) in face_names.iter().enumerate() {
+                                                        if ui
+                                                            .selectable_value(&mut self.face_materials[f], i, name)
+                                                            .changed()
+                                                        {
+                                                            self.materials_dirty = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                    }
+                                }
+
                                 if self.module == Module::Acoustic {
                                     ui.separator();
                                     ui.label("壁の材料（壁ブラシで塗る材料）");
@@ -1937,27 +2481,122 @@ impl App {
                                             }
                                         }
                                     }
-                                    ui.separator();
-                                    ui.label("外周（部屋の境界）の材料");
-                                    let outer_name = self
-                                        .materials
-                                        .get(self.outer_material)
-                                        .map(|m| m.name.clone())
-                                        .unwrap_or_default();
-                                    egui::ComboBox::from_id_source("outer_material")
-                                        .selected_text(outer_name)
-                                        .show_ui(ui, |ui| {
-                                            for (i, name) in material_names.iter().enumerate() {
-                                                if ui.selectable_value(&mut self.outer_material, i, name).changed() {
-                                                    self.materials_dirty = true;
+                                    if !self.acoustic_3d {
+                                        ui.separator();
+                                        ui.label("外周（部屋の境界）の材料");
+                                        let outer_name = self
+                                            .materials
+                                            .get(self.outer_material)
+                                            .map(|m| m.name.clone())
+                                            .unwrap_or_default();
+                                        egui::ComboBox::from_id_source("outer_material")
+                                            .selected_text(outer_name)
+                                            .show_ui(ui, |ui| {
+                                                for (i, name) in material_names.iter().enumerate() {
+                                                    if ui.selectable_value(&mut self.outer_material, i, name).changed() {
+                                                        self.materials_dirty = true;
+                                                    }
                                                 }
-                                            }
-                                        });
+                                            });
+                                    }
                                     ui.label("吸音モデル: 壁隣接セルで圧力を低域/高域に分け、帯域αで減衰させる2帯域近似です");
                                 }
                             }
                             PanelTab::SourceListener => match self.module {
                                 Module::Acoustic => {
+                                if self.acoustic_3d {
+                                    let g = self.acoustic_grid3d();
+                                    let n3 = self.grid3d;
+                                    ui.label("部屋と物理量 (3D FDTD)");
+                                    ui.add(egui::Slider::new(&mut self.room_width_m, 2.0..=30.0).text("部屋の幅 m (x)"));
+                                    ui.add(egui::Slider::new(&mut self.room_depth_m, 2.0..=30.0).text("部屋の奥行き m (y)"));
+                                    ui.add(egui::Slider::new(&mut self.room_height_m, 2.0..=30.0).text("部屋の高さ m (z)"));
+                                    ui.label(format!(
+                                        "部屋: {:.1} x {:.1} x {:.1} m / dx: {:.2} mm / dy: {:.2} mm / dz: {:.2} mm / dt: {:.1} µs",
+                                        self.room_width_m, self.room_depth_m, self.room_height_m,
+                                        g.dx_m * 1000.0, g.dy_m * 1000.0, g.dz_m * 1000.0, g.dt_s * 1e6
+                                    ));
+                                    ui.label(format!("精度限界 f_max: {:.0} Hz (10点/波長)", g.f_max_hz));
+                                    ui.label(format!("サンプルレート: {:.0} Hz", g.sample_rate_hz));
+                                    ui.label(format!(
+                                        "セル数: {} / 推定メモリ: 約 {:.0} MB",
+                                        g.cells,
+                                        acoustic3d_memory_mb(n3)
+                                    ));
+                                    if self.backend == Backend::Cpu && n3 >= 192 {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(255, 165, 0),
+                                            "警告: CPU計算で 192^3 以上は非常に遅くなります（GPU推奨）",
+                                        );
+                                    }
+
+                                    ui.separator();
+                                    ui.label("音源");
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.acoustic_source, AcousticSource::Pulse, "Pulse");
+                                        ui.selectable_value(&mut self.acoustic_source, AcousticSource::Sine, "Sine");
+                                    });
+                                    if self.acoustic_source == AcousticSource::Sine {
+                                        let f_hi = 4000.0f32.min(g.f_max_hz);
+                                        if self.sine_freq_hz > f_hi {
+                                            self.sine_freq_hz = f_hi;
+                                        }
+                                        ui.add(egui::Slider::new(&mut self.sine_freq_hz, 20.0..=f_hi).text("周波数 Hz"));
+                                    } else if ui.button("パルス発射").clicked() {
+                                        fire_pulse = true;
+                                    }
+                                    ui.label(format!(
+                                        "音源位置 (x, y, z): ({:.0}, {:.0}, {:.0})",
+                                        self.source3d.0, self.source3d.1, self.source3d.2
+                                    ));
+                                    let max_c = n3 as f32 - 1.0;
+                                    ui.add(egui::Slider::new(&mut self.source3d.0, 0.0..=max_c).text("音源 x"));
+                                    ui.add(egui::Slider::new(&mut self.source3d.1, 0.0..=max_c).text("音源 y"));
+                                    ui.add(egui::Slider::new(&mut self.source3d.2, 0.0..=max_c).text("音源 z"));
+
+                                    ui.separator();
+                                    ui.label(format!("リスナー一覧（{} / {}）", self.listeners3d.len(), MAX_LISTENERS));
+                                    ui.label("追加: 編集タブの「リスナー追加」ブラシでスライスをクリック");
+                                    if self.place_coord >= n3 {
+                                        self.place_coord = n3 - 1;
+                                    }
+                                    ui.add(
+                                        egui::Slider::new(&mut self.place_coord, 0..=(n3 - 1))
+                                            .text(format!("配置位置 ({})", self.slice_plane.out_axis_name())),
+                                    );
+                                    ui.label("クリックで置く音源/リスナーの面外座標です");
+                                    let mut remove_idx3: Option<usize> = None;
+                                    for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("L{}: ({}, {}, {})", i + 1, lx, ly, lz));
+                                            if self.listeners3d.len() > 1 && ui.button("削除").clicked() {
+                                                remove_idx3 = Some(i);
+                                            }
+                                        });
+                                    }
+                                    if let Some(i) = remove_idx3 {
+                                        remove_listener_req = Some(i);
+                                    }
+
+                                    ui.separator();
+                                    ui.label("計算の進み方");
+                                    ui.horizontal(|ui| {
+                                        ui.label("ステップ/フレーム");
+                                        for v in [10u32, 50, 200, 1000] {
+                                            ui.selectable_value(&mut self.step_budget, v, v.to_string());
+                                        }
+                                    });
+                                    ui.label(format!("シミュレーション時間: {:.1} ms", self.acoustic_sim_time * 1000.0));
+                                    if self.acoustic_real_time > 0.0 {
+                                        ui.label(format!(
+                                            "実行速度: {:.3} x (sim秒/実秒)",
+                                            self.acoustic_sim_time / self.acoustic_real_time
+                                        ));
+                                    }
+                                    let recorded_s = (self.acoustic_steps.min(HISTORY_CAP as u64) as f32) * g.dt_s;
+                                    let cap_s = HISTORY_CAP as f32 * g.dt_s;
+                                    ui.label(format!("記録: {recorded_s:.2} s / 最大 {cap_s:.2} s"));
+                                } else {
                                     let ag = acoustic_grid_params_rect(self.room_width_m, self.room_height_m, self.grid);
                                     ui.label("部屋と物理量 (FDTD)");
                                     ui.add(egui::Slider::new(&mut self.room_width_m, 2.0..=30.0).text("部屋の幅 m"));
@@ -2024,6 +2663,7 @@ impl App {
                                     let recorded_s = (self.acoustic_steps.min(HISTORY_CAP as u64) as f32) * ag.dt_s;
                                     let cap_s = HISTORY_CAP as f32 * ag.dt_s;
                                     ui.label(format!("記録: {recorded_s:.2} s / 最大 {cap_s:.2} s"));
+                                }
                                 }
                                 Module::Wave => {
                                     ui.label("発振源とプローブ");
@@ -2149,7 +2789,7 @@ impl App {
                                             .listener_analyses
                                             .iter()
                                             .enumerate()
-                                            .map(|(i, a)| format!("L{} ({}, {})", i + 1, a.pos.0, a.pos.1))
+                                            .map(|(i, a)| format!("L{} {}", i + 1, a.pos_label))
                                             .collect();
                                         ui.label(format!("リスナー位置: {}", positions.join(" / ")));
                                         ui.label("ISO 3382 指標（広帯域）");
@@ -2241,7 +2881,7 @@ impl App {
                                         load_project_req = true;
                                     }
                                 });
-                                ui.label("形式: JSON（version 2、v0.4 の version 1 も読み込めます）");
+                                ui.label("形式: JSON（version 3、v0.4 の v1 と v0.5 の v2 も読み込めます）");
                                 ui.separator();
                                 ui.label("書き出し");
                                 if ui.button("画面をPNG保存").clicked() {
@@ -2276,10 +2916,11 @@ impl App {
                 let win_w_pt = self.config.width as f32 / scale;
                 let win_h_pt = self.config.height as f32 / scale;
                 let sim_w_pt = (win_w_pt - PANEL_WIDTH_POINTS).max(1.0);
+                let dn = self.display_n() as f32;
                 let to_screen = |gx: f32, gy: f32| -> egui::Pos2 {
                     egui::pos2(
-                        PANEL_WIDTH_POINTS + (gx + 0.5) / self.grid as f32 * sim_w_pt,
-                        (gy + 0.5) / self.grid as f32 * win_h_pt,
+                        PANEL_WIDTH_POINTS + (gx + 0.5) / dn * sim_w_pt,
+                        (gy + 0.5) / dn * win_h_pt,
                     )
                 };
                 let painter = ctx.layer_painter(egui::LayerId::new(
@@ -2287,6 +2928,41 @@ impl App {
                     egui::Id::new("sim_markers"),
                 ));
                 match self.module {
+                    Module::Acoustic if self.acoustic_3d => {
+                        // Markers appear on the slice they belong to
+                        // (dimmed when within 2 cells of it).
+                        let draw_marker = |x: u32, y: u32, z: u32, label: &str, color: egui::Color32| {
+                            let (u, v, w) = self.slice_plane.from_xyz(x, y, z);
+                            let dist = (w as i32 - self.slice_index as i32).abs();
+                            if dist > 2 {
+                                return;
+                            }
+                            let p = to_screen(u as f32, v as f32);
+                            let (radius, col) = if dist == 0 {
+                                (7.0, color)
+                            } else {
+                                (4.0, egui::Color32::from_gray(150))
+                            };
+                            painter.circle_stroke(p, radius, egui::Stroke::new(2.0_f32, col));
+                            painter.text(
+                                p + egui::vec2(9.0, -6.0),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(12.0),
+                                col,
+                            );
+                        };
+                        draw_marker(
+                            self.source3d.0 as u32,
+                            self.source3d.1 as u32,
+                            self.source3d.2 as u32,
+                            "S",
+                            egui::Color32::YELLOW,
+                        );
+                        for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                            draw_marker(lx, ly, lz, &format!("{}", i + 1), egui::Color32::LIGHT_GREEN);
+                        }
+                    }
                     Module::Acoustic => {
                         let s = to_screen(self.source_pos.0, self.source_pos.1);
                         painter.circle_stroke(s, 7.0, egui::Stroke::new(2.0_f32, egui::Color32::YELLOW));
@@ -2332,10 +3008,31 @@ impl App {
         }
         if (self.room_width_m - room_width_before).abs() > f32::EPSILON
             || (self.room_height_m - room_height_before).abs() > f32::EPSILON
+            || (self.room_depth_m - room_depth_before).abs() > f32::EPSILON
         {
             // dt changed: recorded history no longer matches the sample
             // rate, so the acoustic run starts over.
             self.reset_requested = true;
+        }
+        if self.grid3d != grid3d_before {
+            self.reset_3d_state();
+            self.status_msg = format!("3Dグリッドを {}^3 に変更しました", self.grid3d);
+        }
+        if self.acoustic_3d != dimension_before {
+            self.sync_listeners();
+            self.reset_requested = true;
+            self.status_msg = if self.acoustic_3d {
+                "3D音響モードに切り替えました".to_string()
+            } else {
+                "2D音響モードに切り替えました".to_string()
+            };
+        }
+        // Display texture must match the active sim's output size.
+        if self.display_size != self.display_n() {
+            self.rebuild_display();
+        }
+        if extrude_req {
+            self.extrude_2d_to_3d();
         }
         if fire_pulse {
             self.pulse_pending = true;
@@ -2381,12 +3078,23 @@ impl App {
             for v in &mut self.material_map {
                 *v = 0;
             }
+            for v in &mut self.voxels {
+                *v = 0;
+            }
             self.obstacles_dirty = true;
             self.materials_dirty = true;
+            self.voxels_dirty = true;
             self.status_msg = "壁を全消去しました".to_string();
         }
         if let Some(i) = remove_listener_req {
-            if self.listeners.len() > 1 && i < self.listeners.len() {
+            if self.acoustic_3d {
+                if self.listeners3d.len() > 1 && i < self.listeners3d.len() {
+                    self.listeners3d.remove(i);
+                    self.sync_listeners();
+                    self.reset_requested = true;
+                    self.status_msg = format!("リスナー {} を削除しました", i + 1);
+                }
+            } else if self.listeners.len() > 1 && i < self.listeners.len() {
                 self.listeners.remove(i);
                 self.sync_listeners();
                 self.reset_requested = true;
@@ -2426,10 +3134,23 @@ impl App {
                 a.upload_material_map(&self.queue, &self.material_map);
                 a.upload_materials(&self.queue, &self.material_table());
             }
+            if let Some(a3) = &self.acoustic3d {
+                a3.upload_materials(&self.queue, &self.material_table());
+            }
             self.cpu_acoustic
                 .set_materials(self.material_table(), self.outer_material);
             self.cpu_acoustic.set_material_map(&self.material_map);
+            self.cpu_acoustic3d
+                .set_materials(self.material_table(), self.face_materials);
             self.materials_dirty = false;
+        }
+        let voxels_changed = self.voxels_dirty;
+        if self.voxels_dirty {
+            if let Some(a3) = &self.acoustic3d {
+                a3.upload_voxels(&self.queue, &self.voxels);
+            }
+            self.cpu_acoustic3d.set_voxels(&self.voxels);
+            self.voxels_dirty = false;
         }
         if self.particles_reset {
             self.cpu_fluid.reset_particles(self.particle_count as usize);
@@ -2448,9 +3169,13 @@ impl App {
             if let Some(a) = &self.acoustic {
                 a.clear(&mut encoder);
             }
+            if let Some(a3) = &self.acoustic3d {
+                a3.clear(&mut encoder);
+            }
             self.cpu_wave.clear();
             self.cpu_fluid.clear();
             self.cpu_acoustic.clear();
+            self.cpu_acoustic3d.clear();
             self.reset_acoustic_state();
             self.reset_requested = false;
             if self.backend == Backend::Cpu {
@@ -2472,7 +3197,13 @@ impl App {
             && match self.module {
                 Module::Wave => self.wave.is_some(),
                 Module::Fluid => self.fluid.is_some(),
-                Module::Acoustic => self.acoustic.is_some(),
+                Module::Acoustic => {
+                    if self.acoustic_3d {
+                        self.acoustic3d.is_some()
+                    } else {
+                        self.acoustic.is_some()
+                    }
+                }
             };
         if do_step && !use_gpu {
             // ---- CPU solvers (Rayon) -> RGBA -> display texture ----
@@ -2561,50 +3292,100 @@ impl App {
                     }
                 }
                 Module::Acoustic => {
-                    let ag = self.acoustic_grid();
                     let steps = if was_single_step { 1 } else { self.step_budget };
-                    for _ in 0..steps {
-                        let mut p = AcousticParams::default();
-                        p.width = self.grid;
-                        p.height = self.grid;
-                        p.coef_x = ag.coef_x;
-                        p.coef_y = ag.coef_y;
-                        p.filter_k = boundary_filter_k(ag.dt_s);
-                        p.outer_material = self.outer_material as u32;
-                        p.listener_count = self.listeners.len() as u32;
-                        for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
-                            p.set_listener(i, lx, ly);
-                        }
-                        p.step_index = self.acoustic_steps as u32;
-                        if self.pulse_pending {
-                            p.inject_x = self.source_pos.0;
-                            p.inject_y = self.source_pos.1;
-                            p.inject_strength = 2.0;
-                            p.inject_radius = 3.0;
-                            self.pulse_pending = false;
-                        }
-                        if self.acoustic_source == AcousticSource::Sine {
-                            let phase = std::f32::consts::TAU
-                                * self.sine_freq_hz
-                                * self.acoustic_sim_time as f32;
-                            p.osc_value = phase.sin() * 0.9;
-                            p.osc_x = self.source_pos.0;
-                            p.osc_y = self.source_pos.1;
-                            p.osc_radius = 3.0;
-                        }
-                        self.cpu_acoustic.step(&p);
-                        // Record every listener (CPU: direct array reads).
-                        for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
-                            let v = self.cpu_acoustic.probe(lx, ly);
-                            if let Some(h) = self.acoustic_histories.get_mut(i) {
-                                h.push(v);
+                    if self.acoustic_3d {
+                        let g = self.acoustic_grid3d();
+                        for _ in 0..steps {
+                            let mut p = Acoustic3dParams::default();
+                            p.n = self.grid3d;
+                            p.coef_x = g.coef_x;
+                            p.coef_y = g.coef_y;
+                            p.coef_z = g.coef_z;
+                            p.filter_k = boundary_filter_k(g.dt_s);
+                            p.set_face_materials(&self.face_materials);
+                            p.listener_count = self.listeners3d.len() as u32;
+                            for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                                p.set_listener(i, lx, ly, lz);
                             }
-                            if i == 0 {
-                                self.probe_value = v;
+                            p.step_index = self.acoustic_steps as u32;
+                            p.slice_plane = self.slice_plane.index();
+                            p.slice_index = self.slice_index;
+                            if self.pulse_pending {
+                                p.inject_x = self.source3d.0;
+                                p.inject_y = self.source3d.1;
+                                p.inject_z = self.source3d.2;
+                                p.inject_strength = 2.0;
+                                p.inject_radius = 3.0;
+                                self.pulse_pending = false;
                             }
+                            if self.acoustic_source == AcousticSource::Sine {
+                                let phase = std::f32::consts::TAU
+                                    * self.sine_freq_hz
+                                    * self.acoustic_sim_time as f32;
+                                p.osc_value = phase.sin() * 0.9;
+                                p.osc_x = self.source3d.0;
+                                p.osc_y = self.source3d.1;
+                                p.osc_z = self.source3d.2;
+                                p.osc_radius = 3.0;
+                            }
+                            self.cpu_acoustic3d.step(&p);
+                            for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                                let v = self.cpu_acoustic3d.probe(lx, ly, lz);
+                                if let Some(h) = self.acoustic_histories.get_mut(i) {
+                                    h.push(v);
+                                }
+                                if i == 0 {
+                                    self.probe_value = v;
+                                }
+                            }
+                            self.acoustic_steps += 1;
+                            self.acoustic_sim_time += g.dt_s as f64;
                         }
-                        self.acoustic_steps += 1;
-                        self.acoustic_sim_time += ag.dt_s as f64;
+                    } else {
+                        let ag = self.acoustic_grid();
+                        for _ in 0..steps {
+                            let mut p = AcousticParams::default();
+                            p.width = self.grid;
+                            p.height = self.grid;
+                            p.coef_x = ag.coef_x;
+                            p.coef_y = ag.coef_y;
+                            p.filter_k = boundary_filter_k(ag.dt_s);
+                            p.outer_material = self.outer_material as u32;
+                            p.listener_count = self.listeners.len() as u32;
+                            for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
+                                p.set_listener(i, lx, ly);
+                            }
+                            p.step_index = self.acoustic_steps as u32;
+                            if self.pulse_pending {
+                                p.inject_x = self.source_pos.0;
+                                p.inject_y = self.source_pos.1;
+                                p.inject_strength = 2.0;
+                                p.inject_radius = 3.0;
+                                self.pulse_pending = false;
+                            }
+                            if self.acoustic_source == AcousticSource::Sine {
+                                let phase = std::f32::consts::TAU
+                                    * self.sine_freq_hz
+                                    * self.acoustic_sim_time as f32;
+                                p.osc_value = phase.sin() * 0.9;
+                                p.osc_x = self.source_pos.0;
+                                p.osc_y = self.source_pos.1;
+                                p.osc_radius = 3.0;
+                            }
+                            self.cpu_acoustic.step(&p);
+                            // Record every listener (CPU: direct array reads).
+                            for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
+                                let v = self.cpu_acoustic.probe(lx, ly);
+                                if let Some(h) = self.acoustic_histories.get_mut(i) {
+                                    h.push(v);
+                                }
+                                if i == 0 {
+                                    self.probe_value = v;
+                                }
+                            }
+                            self.acoustic_steps += 1;
+                            self.acoustic_sim_time += ag.dt_s as f64;
+                        }
                     }
                 }
             }
@@ -2714,59 +3495,118 @@ impl App {
                     }
                 }
                 Module::Acoustic => {
-                    let ag = self.acoustic_grid();
                     let steps = if was_single_step { 1 } else { self.step_budget };
-                    // use_gpu guarantees the Acoustic GPU sim exists here.
-                    // The shader records the listener sample every step
-                    // into the on-device history ring buffer.
-                    for _ in 0..steps {
-                        let mut p = AcousticParams::default();
-                        p.width = self.grid;
-                        p.height = self.grid;
-                        p.coef_x = ag.coef_x;
-                        p.coef_y = ag.coef_y;
-                        p.filter_k = boundary_filter_k(ag.dt_s);
-                        p.outer_material = self.outer_material as u32;
-                        p.listener_count = self.listeners.len() as u32;
-                        for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
-                            p.set_listener(i, lx, ly);
+                    // use_gpu guarantees the active dimension's GPU sim
+                    // exists here. The shader records the listener
+                    // sample every step into the on-device history
+                    // ring buffer.
+                    if self.acoustic_3d {
+                        let g = self.acoustic_grid3d();
+                        for _ in 0..steps {
+                            let mut p = Acoustic3dParams::default();
+                            p.n = self.grid3d;
+                            p.coef_x = g.coef_x;
+                            p.coef_y = g.coef_y;
+                            p.coef_z = g.coef_z;
+                            p.filter_k = boundary_filter_k(g.dt_s);
+                            p.set_face_materials(&self.face_materials);
+                            p.listener_count = self.listeners3d.len() as u32;
+                            for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                                p.set_listener(i, lx, ly, lz);
+                            }
+                            p.step_index = self.acoustic_steps as u32;
+                            p.slice_plane = self.slice_plane.index();
+                            p.slice_index = self.slice_index;
+                            if self.pulse_pending {
+                                p.inject_x = self.source3d.0;
+                                p.inject_y = self.source3d.1;
+                                p.inject_z = self.source3d.2;
+                                p.inject_strength = 2.0;
+                                p.inject_radius = 3.0;
+                                self.pulse_pending = false;
+                            }
+                            if self.acoustic_source == AcousticSource::Sine {
+                                let phase = std::f32::consts::TAU
+                                    * self.sine_freq_hz
+                                    * self.acoustic_sim_time as f32;
+                                p.osc_value = phase.sin() * 0.9;
+                                p.osc_x = self.source3d.0;
+                                p.osc_y = self.source3d.1;
+                                p.osc_z = self.source3d.2;
+                                p.osc_radius = 3.0;
+                            }
+                            if let Some(ac) = self.acoustic3d.as_mut() {
+                                ac.step(&self.queue, &mut encoder, &p);
+                            }
+                            self.acoustic_steps += 1;
+                            self.acoustic_sim_time += g.dt_s as f64;
                         }
-                        p.step_index = self.acoustic_steps as u32;
-                        if self.pulse_pending {
-                            p.inject_x = self.source_pos.0;
-                            p.inject_y = self.source_pos.1;
-                            p.inject_strength = 2.0;
-                            p.inject_radius = 3.0;
-                            self.pulse_pending = false;
+                        if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
+                            if let Some(ac) = self.acoustic3d.as_ref() {
+                                if let Some(&(lx, ly, lz)) = self.listeners3d.first() {
+                                    let idx = voxel_index(self.grid3d, lx, ly, lz) as u64;
+                                    encoder.copy_buffer_to_buffer(
+                                        ac.curr_buffer(),
+                                        idx * 4,
+                                        &self.probe_staging,
+                                        0,
+                                        4,
+                                    );
+                                    schedule_probe = true;
+                                }
+                            }
                         }
-                        if self.acoustic_source == AcousticSource::Sine {
-                            let phase = std::f32::consts::TAU
-                                * self.sine_freq_hz
-                                * self.acoustic_sim_time as f32;
-                            p.osc_value = phase.sin() * 0.9;
-                            p.osc_x = self.source_pos.0;
-                            p.osc_y = self.source_pos.1;
-                            p.osc_radius = 3.0;
+                    } else {
+                        let ag = self.acoustic_grid();
+                        for _ in 0..steps {
+                            let mut p = AcousticParams::default();
+                            p.width = self.grid;
+                            p.height = self.grid;
+                            p.coef_x = ag.coef_x;
+                            p.coef_y = ag.coef_y;
+                            p.filter_k = boundary_filter_k(ag.dt_s);
+                            p.outer_material = self.outer_material as u32;
+                            p.listener_count = self.listeners.len() as u32;
+                            for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
+                                p.set_listener(i, lx, ly);
+                            }
+                            p.step_index = self.acoustic_steps as u32;
+                            if self.pulse_pending {
+                                p.inject_x = self.source_pos.0;
+                                p.inject_y = self.source_pos.1;
+                                p.inject_strength = 2.0;
+                                p.inject_radius = 3.0;
+                                self.pulse_pending = false;
+                            }
+                            if self.acoustic_source == AcousticSource::Sine {
+                                let phase = std::f32::consts::TAU
+                                    * self.sine_freq_hz
+                                    * self.acoustic_sim_time as f32;
+                                p.osc_value = phase.sin() * 0.9;
+                                p.osc_x = self.source_pos.0;
+                                p.osc_y = self.source_pos.1;
+                                p.osc_radius = 3.0;
+                            }
+                            if let Some(ac) = self.acoustic.as_mut() {
+                                ac.step(&self.queue, &mut encoder, &p);
+                            }
+                            self.acoustic_steps += 1;
+                            self.acoustic_sim_time += ag.dt_s as f64;
                         }
-                        if let Some(ac) = self.acoustic.as_mut() {
-                            ac.step(&self.queue, &mut encoder, &p);
-                        }
-                        self.acoustic_steps += 1;
-                        self.acoustic_sim_time += ag.dt_s as f64;
-                    }
-                    // Probe snapshot for the panel (one cell, every 15
-                    // frames — same staging machinery as Wave).
-                    if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
-                        if let Some(ac) = self.acoustic.as_ref() {
-                            let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
-                            encoder.copy_buffer_to_buffer(
-                                ac.curr_buffer(),
-                                idx * 4,
-                                &self.probe_staging,
-                                0,
-                                4,
-                            );
-                            schedule_probe = true;
+                        // Probe snapshot for the panel (one cell, every 15
+                        // frames — same staging machinery as Wave).
+                        if self.probe_pending.is_none() && self.frame_index % 15 == 0 {
+                            if let Some(ac) = self.acoustic.as_ref() {
+                                let idx = (self.probe_pos.1 * self.grid + self.probe_pos.0) as u64;
+                                encoder.copy_buffer_to_buffer(
+                                    ac.curr_buffer(),
+                                    idx * 4,
+                                    &self.probe_staging,
+                                    0,
+                                    4,
+                                );
+                                schedule_probe = true;
+                            }
                         }
                     }
                 }
@@ -2778,6 +3618,23 @@ impl App {
             p.height = self.grid;
             // A zero-force step would still advect; instead do nothing when paused.
             let _ = &mut p;
+        }
+        // 3D slice refresh: while stepping, the step shader writes
+        // the slice; while paused, redraw it explicitly so slice
+        // changes and wall edits show immediately.
+        if self.module == Module::Acoustic && self.acoustic_3d {
+            let key = Some((self.slice_plane, self.slice_index));
+            if use_gpu {
+                if !do_step {
+                    if let Some(ac) = self.acoustic3d.as_ref() {
+                        ac.draw_slice(&self.queue, &mut encoder, self.slice_plane, self.slice_index);
+                    }
+                }
+                self.slice_drawn = key;
+            } else if self.slice_drawn != key || voxels_changed {
+                self.upload_cpu_display();
+                self.slice_drawn = key;
+            }
         }
         self.prev_grid_pos = if self.mouse_down { grid_pos } else { None };
         self.prev_mouse_down = self.mouse_down;
@@ -2926,6 +3783,7 @@ struct GpuSims {
     wave: Option<WaveSim>,
     fluid: Option<FluidSim>,
     acoustic: Option<AcousticSim>,
+    acoustic3d: Option<Acoustic3dSim>,
     error: Option<String>,
 }
 
@@ -2936,6 +3794,8 @@ struct GpuSims {
 async fn create_gpu_sims(
     device: &wgpu::Device,
     grid: u32,
+    grid3d: u32,
+    dim3d: bool,
     display_view: &wgpu::TextureView,
 ) -> GpuSims {
     let mut errors: Vec<String> = Vec::new();
@@ -2976,6 +3836,27 @@ async fn create_gpu_sims(
         None => Some(acoustic),
     };
 
+    // The 3D sim writes a grid3d-sized slice into the display
+    // texture, so it is only created while the 3D mode is active
+    // (when the display texture is grid3d-sized). Buffer sizes at
+    // 256^3 can exceed a small iGPU's limits; fault isolation
+    // turns that into a CPU fallback for the 3D mode.
+    let acoustic3d = if dim3d {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let sim = Acoustic3dSim::new(device, grid3d, display_view);
+        device.poll(wgpu::Maintain::Wait);
+        match device.pop_error_scope().await {
+            Some(e) => {
+                crate::log::log(&format!("GPU Acoustic3dSim creation FAILED: {e}"));
+                errors.push(format!("Acoustic3D: {e}"));
+                None
+            }
+            None => Some(sim),
+        }
+    } else {
+        None
+    };
+
     let error = if errors.is_empty() {
         None
     } else {
@@ -2985,6 +3866,7 @@ async fn create_gpu_sims(
         wave,
         fluid,
         acoustic,
+        acoustic3d,
         error,
     }
 }
@@ -2995,9 +3877,11 @@ async fn create_gpu_sims(
 fn create_gpu_sims_blocking(
     device: &wgpu::Device,
     grid: u32,
+    grid3d: u32,
+    dim3d: bool,
     display_view: &wgpu::TextureView,
 ) -> GpuSims {
-    pollster::block_on(create_gpu_sims(device, grid, display_view))
+    pollster::block_on(create_gpu_sims(device, grid, grid3d, dim3d, display_view))
 }
 
 fn create_display_texture(device: &wgpu::Device, grid: u32) -> wgpu::Texture {
