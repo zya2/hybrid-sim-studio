@@ -1,20 +1,26 @@
-//! Project save / load (v0.4): the whole GUI state persisted as one
-//! JSON document (see DESIGN.md "プロジェクトファイル形式").
+//! Project save / load (v0.4, format v2 in v0.5): the whole GUI
+//! state persisted as one JSON document (see DESIGN.md
+//! "プロジェクトファイル形式").
 //!
 //! Format:
-//! - `version` field (= PROJECT_VERSION). Loading a file whose version
-//!   is unknown returns an error; the app shows it in the status line
-//!   instead of panicking.
+//! - `version` field (currently 2). Version 1 files (v0.4) are
+//!   accepted and migrated: the single absorption slider becomes
+//!   the custom material (all bands = old value), painted walls
+//!   get that material, and the single listener becomes the
+//!   listener list. Unknown versions return an error; the app
+//!   shows it in the status line instead of panicking.
 //! - The obstacle bitmap is shared by all modules in the app (one
 //!   `obstacles` array), so it is stored once: grid*grid bytes, one per
 //!   cell (0 = free, 1 = wall), base64-encoded (standard alphabet,
 //!   with padding).
+//! - The material map (v2) is stored the same way: grid*grid
+//!   bytes of material ids, meaningful on wall cells.
 //! - Acoustic source/listener positions are stored in grid-cell
 //!   coordinates, exactly as the app keeps them.
 
 use serde::{Deserialize, Serialize};
 
-pub const PROJECT_VERSION: u32 = 1;
+pub const PROJECT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QualityState {
@@ -35,24 +41,70 @@ pub struct WaveState {
     pub brush_radius: f32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_particle_count() -> u32 {
+    10_000
+}
+
+fn default_particle_lifetime() -> f32 {
+    4.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FluidState {
     pub dye_dissipation: f32,
     pub vel_dissipation: f32,
     pub splat_radius: f32,
+    /// Tracer particles (v0.5; defaults keep v1 files loadable).
+    #[serde(default = "default_true")]
+    pub particles_on: bool,
+    #[serde(default = "default_particle_count")]
+    pub particle_count: u32,
+    #[serde(default = "default_particle_lifetime")]
+    pub particle_lifetime: f32,
+    #[serde(default = "default_true")]
+    pub particle_color_speed: bool,
+}
+
+/// One wall material in the project file (v2): name + octave-band
+/// absorption coefficients [125, 250, 500, 1k, 2k, 4k] Hz.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialState {
+    pub name: String,
+    pub alpha: [f32; 6],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AcousticState {
     pub room_width_m: f32,
     pub room_height_m: f32,
+    /// v1 single absorption slider. Kept for parsing v1 files;
+    /// v2 ignores it (migration turns it into the custom material).
+    #[serde(default)]
     pub absorption: f32,
     /// "pulse" or "sine".
     pub source_mode: String,
     pub sine_freq_hz: f32,
     pub step_budget: u32,
     pub source_pos: [f32; 2],
+    /// v1 single listener position (v2 uses `listeners`).
+    #[serde(default)]
     pub listener_pos: [u32; 2],
+    /// Listener positions (v2, 1..=4 entries).
+    #[serde(default)]
+    pub listeners: Vec<[u32; 2]>,
+    /// Material table (v2).
+    #[serde(default)]
+    pub materials: Vec<MaterialState>,
+    /// Material id used at the outer boundary (v2).
+    #[serde(default)]
+    pub outer_material: usize,
+    /// Base64 of grid*grid material-id bytes (v2).
+    #[serde(default)]
+    pub material_map_b64: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,13 +129,14 @@ impl ProjectFile {
     }
 
     /// Parse and validate. Any problem (bad JSON, unknown version,
-    /// obstacle size mismatch) is an Err with a user-facing message.
+    /// obstacle/material size mismatch) is an Err with a
+    /// user-facing message. Version 1 files are migrated to v2.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let p: ProjectFile =
+        let mut p: ProjectFile =
             serde_json::from_str(text).map_err(|e| format!("プロジェクトファイルを読み取れません: {e}"))?;
-        if p.version != PROJECT_VERSION {
+        if p.version != 1 && p.version != PROJECT_VERSION {
             return Err(format!(
-                "未対応のプロジェクト形式です (version {}、対応は {})",
+                "未対応のプロジェクト形式です (version {}、対応は 1〜{})",
                 p.version, PROJECT_VERSION
             ));
         }
@@ -98,7 +151,61 @@ impl ProjectFile {
                 expected
             ));
         }
+        if p.version == 1 {
+            p.migrate_v1(&bytes);
+        }
+        // v2 validation (also covers migrated v1 files).
+        if p.acoustic.materials.is_empty() {
+            return Err("材質データがありません".to_string());
+        }
+        if p.acoustic.outer_material >= p.acoustic.materials.len() {
+            return Err("外周材質の指定が不正です".to_string());
+        }
+        let map = base64_decode(&p.acoustic.material_map_b64)
+            .map_err(|e| format!("材質マップが壊れています: {e}"))?;
+        if map.len() != expected {
+            return Err(format!(
+                "材質マップのサイズがグリッドと一致しません ({} bytes, グリッド {} は {} bytes)",
+                map.len(),
+                p.grid,
+                expected
+            ));
+        }
+        if map.iter().any(|&id| (id as usize) >= p.acoustic.materials.len()) {
+            return Err("材質マップに未定義の材質IDが含まれています".to_string());
+        }
+        if p.acoustic.listeners.is_empty() {
+            p.acoustic.listeners = vec![p.acoustic.listener_pos];
+        }
+        p.acoustic.listeners.truncate(crate::acoustic::MAX_LISTENERS);
         Ok(p)
+    }
+
+    /// Migrate a v1 project (single absorption slider, single
+    /// listener) to v2 in place: the old absorption becomes the
+    /// custom material (all bands equal), every painted wall gets
+    /// that material, the outer boundary uses it too, and the
+    /// single listener becomes a one-element list.
+    fn migrate_v1(&mut self, obstacle_bytes: &[u8]) {
+        let old_absorption = self.acoustic.absorption.clamp(0.0, 1.0);
+        let mut materials: Vec<MaterialState> = crate::acoustic::material_presets()
+            .iter()
+            .map(|m| MaterialState {
+                name: m.name.clone(),
+                alpha: m.alpha,
+            })
+            .collect();
+        let custom = crate::acoustic::CUSTOM_MATERIAL_INDEX;
+        materials[custom].alpha = [old_absorption; 6];
+        self.acoustic.materials = materials;
+        self.acoustic.outer_material = custom;
+        let map: Vec<u8> = obstacle_bytes
+            .iter()
+            .map(|&b| if b > 0 { custom as u8 } else { 0 })
+            .collect();
+        self.acoustic.material_map_b64 = base64_encode(&map);
+        self.acoustic.listeners = vec![self.acoustic.listener_pos];
+        self.version = PROJECT_VERSION;
     }
 
     /// Decode the stored obstacle bitmap to the app's f32 array.
@@ -109,6 +216,11 @@ impl ProjectFile {
             .map(|&b| if b > 0 { 1.0 } else { 0.0 })
             .collect()
     }
+
+    /// Decode the stored material map (one material id per cell).
+    pub fn material_map(&self) -> Vec<u8> {
+        base64_decode(&self.acoustic.material_map_b64).unwrap_or_default()
+    }
 }
 
 /// Encode the app's f32 obstacle array (values > 0.5 are walls).
@@ -118,6 +230,11 @@ pub fn encode_obstacles(obstacles: &[f32]) -> String {
         .map(|&v| if v > 0.5 { 1u8 } else { 0u8 })
         .collect();
     base64_encode(&bytes)
+}
+
+/// Encode the per-cell material map (one material id byte per cell).
+pub fn encode_material_map(map: &[u8]) -> String {
+    base64_encode(map)
 }
 
 // ------------------------------------------------------------------
@@ -198,6 +315,17 @@ mod tests {
         obstacles[0] = 1.0;
         obstacles[100] = 1.0;
         obstacles[(grid * grid - 1) as usize] = 1.0;
+        let mut material_map = vec![0u8; (grid * grid) as usize];
+        material_map[0] = 4; // carpet
+        material_map[100] = 5; // absorber panel
+        material_map[(grid * grid - 1) as usize] = 1; // glass
+        let materials: Vec<MaterialState> = crate::acoustic::material_presets()
+            .iter()
+            .map(|m| MaterialState {
+                name: m.name.clone(),
+                alpha: m.alpha,
+            })
+            .collect();
         ProjectFile {
             version: PROJECT_VERSION,
             module: "acoustic".to_string(),
@@ -222,6 +350,10 @@ mod tests {
                 dye_dissipation: 0.99,
                 vel_dissipation: 0.998,
                 splat_radius: 12.0,
+                particles_on: true,
+                particle_count: 50_000,
+                particle_lifetime: 6.5,
+                particle_color_speed: false,
             },
             acoustic: AcousticState {
                 room_width_m: 6.0,
@@ -232,6 +364,10 @@ mod tests {
                 step_budget: 200,
                 source_pos: [16.0, 32.0],
                 listener_pos: [48, 32],
+                listeners: vec![[48, 32], [20, 10], [60, 60]],
+                materials,
+                outer_material: 3,
+                material_map_b64: encode_material_map(&material_map),
             },
             obstacles_b64: encode_obstacles(&obstacles),
         }
@@ -250,6 +386,63 @@ mod tests {
         assert_eq!(obs[100], 1.0);
         assert_eq!(obs[64 * 64 - 1], 1.0);
         assert_eq!(obs.iter().filter(|&&v| v > 0.5).count(), 3);
+        // Material map and listeners survive too.
+        let map = q.material_map();
+        assert_eq!(map.len(), 64 * 64);
+        assert_eq!(map[0], 4);
+        assert_eq!(map[100], 5);
+        assert_eq!(map[64 * 64 - 1], 1);
+        assert_eq!(q.acoustic.listeners, vec![[48, 32], [20, 10], [60, 60]]);
+        assert_eq!(q.acoustic.outer_material, 3);
+    }
+
+    #[test]
+    fn project_v1_migrates_absorption_to_custom_material() {
+        // A minimal v1 file as written by v0.4 (no v2 fields).
+        let grid = 4u32;
+        let mut obstacles = vec![0.0f32; (grid * grid) as usize];
+        obstacles[5] = 1.0;
+        obstacles[6] = 1.0;
+        let v1 = serde_json::json!({
+            "version": 1,
+            "module": "acoustic",
+            "grid": grid,
+            "backend": "auto",
+            "quality": {
+                "fluid_jacobi": 20, "fluid_substeps": 1, "wave_substeps": 1,
+                "vorticity_on": false, "vorticity_strength": 2.0
+            },
+            "wave": {
+                "damping": 0.996, "speed": 0.45, "oscillator": false,
+                "osc_freq": 1.0, "source_pos": [1.0, 2.0], "brush_radius": 6.0
+            },
+            "fluid": {
+                "dye_dissipation": 0.995, "vel_dissipation": 0.999, "splat_radius": 10.0
+            },
+            "acoustic": {
+                "room_width_m": 5.0, "room_height_m": 5.0, "absorption": 0.35,
+                "source_mode": "pulse", "sine_freq_hz": 440.0, "step_budget": 50,
+                "source_pos": [1.0, 2.0], "listener_pos": [3, 2]
+            },
+            "obstacles_b64": encode_obstacles(&obstacles)
+        });
+        let p = ProjectFile::from_json(&v1.to_string()).expect("v1 must load");
+        assert_eq!(p.version, PROJECT_VERSION);
+        // Old absorption 0.35 -> custom material with all bands 0.35.
+        let custom = crate::acoustic::CUSTOM_MATERIAL_INDEX;
+        assert_eq!(p.acoustic.materials.len(), 9);
+        assert_eq!(p.acoustic.materials[custom].alpha, [0.35; 6]);
+        assert_eq!(p.acoustic.outer_material, custom);
+        // Painted walls get the custom material; free cells stay 0.
+        let map = p.material_map();
+        assert_eq!(map[5], custom as u8);
+        assert_eq!(map[6], custom as u8);
+        assert_eq!(map[0], 0);
+        // Single listener becomes a one-element list.
+        assert_eq!(p.acoustic.listeners, vec![[3, 2]]);
+        // Particle fields fall back to defaults.
+        assert!(p.fluid.particles_on);
+        assert_eq!(p.fluid.particle_count, 10_000);
     }
 
     #[test]

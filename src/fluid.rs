@@ -7,6 +7,9 @@ use crate::gpu;
 
 pub const PRESSURE_ITERATIONS: u32 = 20;
 
+/// Capacity of the GPU particle buffer (the UI offers up to this).
+pub const MAX_PARTICLES: u32 = 100_000;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FluidParams {
@@ -27,7 +30,15 @@ pub struct FluidParams {
     /// Vorticity confinement strength (0 = off). Used by the
     /// curl/vorticity passes (v0.3).
     pub vorticity_strength: f32,
-    pub _pad1: f32,
+    /// Active tracer particle count (0 = particles off, v0.5).
+    pub particle_count: u32,
+    /// Particle lifetime in seconds before respawn.
+    pub particle_lifetime: f32,
+    /// Step counter feeding the respawn hash.
+    pub particle_frame: u32,
+    /// 0 = white, 1 = colour by speed.
+    pub particle_color_mode: u32,
+    pub _pad2: f32,
 }
 
 impl Default for FluidParams {
@@ -48,9 +59,37 @@ impl Default for FluidParams {
             splat_g: 0.6,
             splat_b: 1.0,
             vorticity_strength: 0.0,
-            _pad1: 0.0,
+            particle_count: 0,
+            particle_lifetime: 4.0,
+            particle_frame: 0,
+            particle_color_mode: 1,
+            _pad2: 0.0,
         }
     }
+}
+
+/// Initial particle positions (hash-random, staggered ages) —
+/// same hash as the respawn logic so CPU/GPU start alike.
+fn initial_particles(width: u32, height: u32) -> Vec<[f32; 4]> {
+    fn hash01(seed: u32, salt: u32) -> f32 {
+        let mut h = seed
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(salt.wrapping_mul(0x27D4_EB2F));
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h >> 8) as f32 / (1u32 << 24) as f32
+    }
+    (0..MAX_PARTICLES)
+        .map(|i| {
+            [
+                hash01(i, 0) * width as f32,
+                hash01(i, 1) * height as f32,
+                hash01(i, 2) * 2.0,
+                0.0,
+            ]
+        })
+        .collect()
 }
 
 const COMMON: &str = include_str!("shaders/fluid_common.wgsl");
@@ -68,6 +107,8 @@ pub struct FluidSim {
     divergence: wgpu::Buffer,
     curl: wgpu::Buffer,
     obstacle: wgpu::Buffer,
+    /// Tracer particles: vec4(x, y, age, speed), MAX_PARTICLES.
+    particles: wgpu::Buffer,
     uniform: wgpu::Buffer,
     vel_cur: usize,
     dye_cur: usize,
@@ -81,6 +122,8 @@ pub struct FluidSim {
     curl_pipeline: wgpu::ComputePipeline,
     vorticity_pipeline: wgpu::ComputePipeline,
     display_pipeline: wgpu::ComputePipeline,
+    particle_advect_pipeline: wgpu::ComputePipeline,
+    particle_draw_pipeline: wgpu::ComputePipeline,
 
     splat_bgs: Vec<wgpu::BindGroup>,        // index = vel_cur (= dye_cur)
     advect_vel_bgs: Vec<wgpu::BindGroup>,   // index = vel_in
@@ -91,6 +134,8 @@ pub struct FluidSim {
     curl_bgs: Vec<wgpu::BindGroup>,         // index = vel
     vorticity_bgs: Vec<wgpu::BindGroup>,    // index = vel
     display_bgs: Vec<wgpu::BindGroup>,      // index = dye
+    particle_advect_bgs: Vec<wgpu::BindGroup>, // index = vel
+    particle_draw_bg: wgpu::BindGroup,
 }
 
 impl FluidSim {
@@ -111,6 +156,14 @@ impl FluidSim {
         let divergence = gpu::storage_buffer(device, "fluid divergence", n * 4, false);
         let curl = gpu::storage_buffer(device, "fluid curl", n * 4, false);
         let obstacle = gpu::storage_buffer(device, "fluid obstacle", n * 4, false);
+        let particles = {
+            use wgpu::util::DeviceExt;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fluid particles"),
+                contents: bytemuck::cast_slice(&initial_particles(width, height)),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            })
+        };
         let mut params = FluidParams::default();
         params.width = width;
         params.height = height;
@@ -169,6 +222,17 @@ impl FluidSim {
         ]);
         let display_pipeline = gpu::compute_pipeline(device, "fluid display", &shader(include_str!("shaders/fluid_display.wgsl")), &display_layout);
 
+        let particle_advect_layout = gpu::compute_layout(device, "particle advect layout", &[
+            gpu::buf_entry(0, true, false), gpu::buf_entry(1, false, false),
+            gpu::buf_entry(2, true, false), gpu::buf_entry(3, false, true),
+        ]);
+        let particle_advect_pipeline = gpu::compute_pipeline(device, "particle advect", &shader(include_str!("shaders/fluid_particles.wgsl")), &particle_advect_layout);
+
+        let particle_draw_layout = gpu::compute_layout(device, "particle draw layout", &[
+            gpu::buf_entry(0, true, false), gpu::storage_tex_entry(1), gpu::buf_entry(2, false, true),
+        ]);
+        let particle_draw_pipeline = gpu::compute_pipeline(device, "particle draw", &shader(include_str!("shaders/fluid_particle_draw.wgsl")), &particle_draw_layout);
+
         // --- bind groups ---
         fn entry<'a>(binding: u32, b: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
             wgpu::BindGroupEntry {
@@ -185,6 +249,7 @@ impl FluidSim {
         let mut curl_bgs = Vec::new();
         let mut vorticity_bgs = Vec::new();
         let mut display_bgs = Vec::new();
+        let mut particle_advect_bgs = Vec::new();
         for i in 0..2 {
             let o = 1 - i;
             splat_bgs.push(gpu::bind_group(device, "splat bg", &splat_layout, &[
@@ -216,7 +281,15 @@ impl FluidSim {
                 entry(0, &dye[i]), entry(1, &obstacle), entry(2, u),
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(display_view) },
             ]));
+            particle_advect_bgs.push(gpu::bind_group(device, "particle advect bg", &particle_advect_layout, &[
+                entry(0, &vel[i]), entry(1, &particles), entry(2, &obstacle), entry(3, u),
+            ]));
         }
+        let particle_draw_bg = gpu::bind_group(device, "particle draw bg", &particle_draw_layout, &[
+            entry(0, &particles),
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(display_view) },
+            entry(2, u),
+        ]);
 
         Self {
             width,
@@ -227,6 +300,7 @@ impl FluidSim {
             divergence,
             curl,
             obstacle,
+            particles,
             uniform,
             vel_cur: 0,
             dye_cur: 0,
@@ -239,6 +313,8 @@ impl FluidSim {
             curl_pipeline,
             vorticity_pipeline,
             display_pipeline,
+            particle_advect_pipeline,
+            particle_draw_pipeline,
             splat_bgs,
             advect_vel_bgs,
             advect_dye_bgs,
@@ -248,7 +324,19 @@ impl FluidSim {
             curl_bgs,
             vorticity_bgs,
             display_bgs,
+            particle_advect_bgs,
+            particle_draw_bg,
         }
+    }
+
+    /// Re-seed all particles at hash-random positions (used when
+    /// the particle count changes or particles are re-enabled).
+    pub fn reset_particles(&self, queue: &wgpu::Queue) {
+        queue.write_buffer(
+            &self.particles,
+            0,
+            bytemuck::cast_slice(&initial_particles(self.width, self.height)),
+        );
     }
 
     pub fn upload_obstacles(&self, queue: &wgpu::Queue, data: &[f32]) {
@@ -311,6 +399,13 @@ impl FluidSim {
         }
         // 8. Write display texture from dye.
         gpu::dispatch(&mut pass, &self.display_pipeline, &self.display_bgs[self.dye_cur], w, h);
+        // 9. Tracer particles (v0.5): advect through the final
+        // velocity field, then scatter onto the display texture.
+        if params.particle_count > 0 {
+            let count = params.particle_count.min(MAX_PARTICLES);
+            gpu::dispatch_1d(&mut pass, &self.particle_advect_pipeline, &self.particle_advect_bgs[self.vel_cur], count);
+            gpu::dispatch_1d(&mut pass, &self.particle_draw_pipeline, &self.particle_draw_bg, count);
+        }
         drop(pass);
     }
 }

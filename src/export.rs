@@ -5,11 +5,11 @@
 
 use std::path::Path;
 
-use crate::acoustic::BandRt60;
+use crate::acoustic::{BandMetrics, IrMetrics};
 
 /// Physical context written into every export's header so a file stays
 /// interpretable outside the app (reports, spreadsheets).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct AnalysisMeta {
     pub room_width_m: f32,
     pub room_height_m: f32,
@@ -18,21 +18,39 @@ pub struct AnalysisMeta {
     pub dy_m: f32,
     pub dt_s: f32,
     pub f_max_hz: f32,
-    pub absorption: f32,
+    /// Material used at the outer boundary (name + band alphas).
+    pub outer_material: String,
+    /// Summary of wall materials in use (name + cell count).
+    pub materials_summary: String,
     /// Source position in grid-cell coordinates.
     pub source_cell: (f32, f32),
-    /// Listener position in grid cells.
-    pub listener_cell: (u32, u32),
+    /// Listener positions in grid cells.
+    pub listener_cells: Vec<(u32, u32)>,
+}
+
+/// One listener's analysis results for the CSV export (also used
+/// for the spatial average, with label "average").
+#[derive(Clone, Debug)]
+pub struct ListenerExport {
+    pub label: String,
+    pub broadband: IrMetrics,
+    pub bands: Vec<BandMetrics>,
 }
 
 fn meta_header(meta: &AnalysisMeta) -> String {
+    let listeners: Vec<String> = meta
+        .listener_cells
+        .iter()
+        .map(|(x, y)| format!("({x}, {y})"))
+        .collect();
     format!(
         "# Hybrid Sim Studio v{} acoustic analysis export\n\
          # room: {:.2} m x {:.2} m, grid: {} x {}\n\
          # dx: {:.3} mm, dy: {:.3} mm, dt: {:.3} us, sample_rate: {:.1} Hz\n\
          # f_max: {:.1} Hz (10 points per wavelength)\n\
-         # absorption: {:.2}\n\
-         # source_cell: ({:.1}, {:.1}), listener_cell: ({}, {})\n",
+         # outer_material: {}\n\
+         # wall_materials: {}\n\
+         # source_cell: ({:.1}, {:.1}), listener_cells: {}\n",
         env!("CARGO_PKG_VERSION"),
         meta.room_width_m,
         meta.room_height_m,
@@ -43,38 +61,107 @@ fn meta_header(meta: &AnalysisMeta) -> String {
         meta.dt_s * 1e6,
         1.0 / meta.dt_s,
         meta.f_max_hz,
-        meta.absorption,
+        meta.outer_material,
+        meta.materials_summary,
         meta.source_cell.0,
         meta.source_cell.1,
-        meta.listener_cell.0,
-        meta.listener_cell.1,
+        listeners.join(", "),
     )
 }
 
-/// Frequency-response CSV: header comments (incl. the octave-band
-/// RT60 table and the broadband RT60), then `freq_hz,db` rows, with a
-/// `reference_db` column when a stored A/B reference curve is given.
-/// Reference values are matched to the nearest frequency point.
+fn fmt_metric(v: Option<f32>, decimals: usize) -> String {
+    match v {
+        Some(x) => format!("{x:.decimals$}"),
+        None => "not_measurable".to_string(),
+    }
+}
+
+/// Frequency-response CSV: header comments (physical context, the
+/// ISO metrics table with one column per listener plus the spatial
+/// average, and a per-listener section), then `freq_hz,db` rows
+/// for the energy-averaged response, with a `reference_db` column
+/// when a stored A/B reference curve is given. Reference values
+/// are matched to the nearest frequency point.
 pub fn response_csv(
     meta: &AnalysisMeta,
     points: &[(f32, f32)],
     reference: Option<&[(f32, f32)]>,
-    bands: &[BandRt60],
-    broadband_rt60: Option<f32>,
+    listeners: &[ListenerExport],
+    average: &ListenerExport,
 ) -> String {
     let mut out = meta_header(meta);
-    match broadband_rt60 {
-        Some(t) => out.push_str(&format!("# rt60_broadband_s: {t:.3}\n")),
-        None => out.push_str("# rt60_broadband_s: not_measurable\n"),
+    // --- ISO metrics table (rows = metrics, columns = listeners + average)
+    let mut columns: Vec<&ListenerExport> = listeners.iter().collect();
+    columns.push(average);
+    let header: Vec<&str> = columns.iter().map(|c| c.label.as_str()).collect();
+    out.push_str(&format!("# iso_metrics_broadband: metric, {}\n", header.join(", ")));
+    let broadband_rows: [(&str, fn(&IrMetrics) -> Option<f32>, usize); 6] = [
+        ("EDT_s", |m| m.edt, 3),
+        ("T20_s", |m| m.t20, 3),
+        ("T30_RT60_s", |m| m.t30, 3),
+        ("C80_dB", |m| m.c80_db, 2),
+        ("D50_pct", |m| m.d50_pct, 1),
+        ("Ts_ms", |m| m.ts_ms, 1),
+    ];
+    for (name, get, decimals) in broadband_rows {
+        let values: Vec<String> = columns
+            .iter()
+            .map(|c| fmt_metric(get(&c.broadband), decimals))
+            .collect();
+        out.push_str(&format!("#   {name}: {}\n", values.join(", ")));
     }
-    out.push_str("# octave_rt60:\n");
-    for b in bands {
-        if !b.included {
-            out.push_str(&format!("#   {:.0} Hz: excluded (>= f_max)\n", b.center_hz));
-        } else {
-            match b.rt60 {
-                Some(t) => out.push_str(&format!("#   {:.0} Hz: {:.3} s\n", b.center_hz, t)),
-                None => out.push_str(&format!("#   {:.0} Hz: not_measurable\n", b.center_hz)),
+    // --- Per-band T30 / C80 tables
+    for (title, get, decimals) in [
+        ("band_T30_s", (|b: &BandMetrics| b.metrics.t30) as fn(&BandMetrics) -> Option<f32>, 3usize),
+        ("band_C80_dB", (|b: &BandMetrics| b.metrics.c80_db) as fn(&BandMetrics) -> Option<f32>, 2usize),
+    ] {
+        out.push_str(&format!("# {title}: band_Hz, {}\n", header.join(", ")));
+        for (bi, band) in average.bands.iter().enumerate() {
+            if !band.included {
+                out.push_str(&format!("#   {:.0}: excluded (>= f_max)\n", band.center_hz));
+                continue;
+            }
+            let values: Vec<String> = columns
+                .iter()
+                .map(|c| {
+                    c.bands
+                        .get(bi)
+                        .map(|b| fmt_metric(get(b), decimals))
+                        .unwrap_or_else(|| "not_measurable".to_string())
+                })
+                .collect();
+            out.push_str(&format!("#   {:.0}: {}\n", band.center_hz, values.join(", ")));
+        }
+    }
+    // --- Per-listener sections (full metric detail)
+    for (i, l) in listeners.iter().enumerate() {
+        let cell = meta
+            .listener_cells
+            .get(i)
+            .map(|(x, y)| format!("({x}, {y})"))
+            .unwrap_or_else(|| "(?, ?)".to_string());
+        out.push_str(&format!("# listener {} {} cell {}:\n", i + 1, l.label, cell));
+        let m = &l.broadband;
+        out.push_str(&format!(
+            "#   EDT_s: {}, T20_s: {}, T30_RT60_s: {}, C80_dB: {}, D50_pct: {}, Ts_ms: {}\n",
+            fmt_metric(m.edt, 3),
+            fmt_metric(m.t20, 3),
+            fmt_metric(m.t30, 3),
+            fmt_metric(m.c80_db, 2),
+            fmt_metric(m.d50_pct, 1),
+            fmt_metric(m.ts_ms, 1),
+        ));
+        for b in &l.bands {
+            if b.included {
+                out.push_str(&format!(
+                    "#   {:.0} Hz: T30_s: {}, C80_dB: {}, D50_pct: {}\n",
+                    b.center_hz,
+                    fmt_metric(b.metrics.t30, 3),
+                    fmt_metric(b.metrics.c80_db, 2),
+                    fmt_metric(b.metrics.d50_pct, 1),
+                ));
+            } else {
+                out.push_str(&format!("#   {:.0} Hz: excluded (>= f_max)\n", b.center_hz));
             }
         }
     }
@@ -108,11 +195,28 @@ fn nearest_db(points: &[(f32, f32)], f: f32) -> Option<f32> {
 }
 
 /// Listener waveform CSV: `time_s,pressure` rows.
+/// (Single-listener convenience wrapper around the multi version.)
+#[allow(dead_code)]
 pub fn waveform_csv(signal: &[f32], dt_s: f32) -> String {
-    let mut out = String::with_capacity(signal.len() * 24);
-    out.push_str("time_s,pressure\n");
-    for (i, &v) in signal.iter().enumerate() {
-        out.push_str(&format!("{:.6},{:.6}\n", i as f32 * dt_s, v));
+    waveform_csv_multi(&[signal], dt_s)
+}
+
+/// Multi-listener waveform CSV: `time_s,listener1,listener2,...`
+/// rows. Signals are padded with 0.0 to the longest length.
+pub fn waveform_csv_multi(signals: &[&[f32]], dt_s: f32) -> String {
+    let n = signals.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut out = String::with_capacity(n * 24);
+    out.push_str("time_s");
+    for i in 0..signals.len() {
+        out.push_str(&format!(",listener{}", i + 1));
+    }
+    out.push('\n');
+    for i in 0..n {
+        out.push_str(&format!("{:.6}", i as f32 * dt_s));
+        for s in signals {
+            out.push_str(&format!(",{:.6}", s.get(i).copied().unwrap_or(0.0)));
+        }
+        out.push('\n');
     }
     out
 }
@@ -120,20 +224,35 @@ pub fn waveform_csv(signal: &[f32], dt_s: f32) -> String {
 /// Write the listener waveform as a 16-bit mono WAV. The sample rate
 /// is 1/dt rounded to the nearest integer (the FDTD step rate). f32
 /// samples are clamped to [-1, 1] and scaled to i16.
+/// (Single-listener convenience wrapper around the multi version.)
+#[allow(dead_code)]
 pub fn write_wav(path: &Path, signal: &[f32], sample_rate_hz: f32) -> Result<(), String> {
+    write_wav_multi(path, &[signal], sample_rate_hz)
+}
+
+/// Write several listener waveforms as one interleaved 16-bit WAV
+/// (one channel per listener, same sample rate).
+pub fn write_wav_multi(path: &Path, signals: &[&[f32]], sample_rate_hz: f32) -> Result<(), String> {
+    if signals.is_empty() {
+        return Err("書き出す波形がありません".to_string());
+    }
     let spec = hound::WavSpec {
-        channels: 1,
+        channels: signals.len() as u16,
         sample_rate: sample_rate_hz.round().max(1.0) as u32,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer =
         hound::WavWriter::create(path, spec).map_err(|e| format!("WAVを開けません: {e}"))?;
-    for &v in signal {
-        let s = (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-        writer
-            .write_sample(s)
-            .map_err(|e| format!("WAV書き込みに失敗: {e}"))?;
+    let n = signals.iter().map(|s| s.len()).max().unwrap_or(0);
+    for i in 0..n {
+        for s in signals {
+            let v = s.get(i).copied().unwrap_or(0.0);
+            let sample = (v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            writer
+                .write_sample(sample)
+                .map_err(|e| format!("WAV書き込みに失敗: {e}"))?;
+        }
     }
     writer
         .finalize()
@@ -189,6 +308,19 @@ mod tests {
         let peak = samples.iter().map(|s| s.abs()).max().unwrap();
         assert!((peak as i32 - (0.5 * i16::MAX as f32) as i32).abs() < 200);
         let _ = std::fs::remove_file(&path);
+
+        // Multi-channel: one channel per listener, interleaved.
+        let sig_b: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.02).cos() * 0.25).collect();
+        let path2 = std::env::temp_dir().join("hss_test_waveform_multi.wav");
+        write_wav_multi(&path2, &[&signal, &sig_b], fs).expect("write multi wav");
+        let mut reader2 = hound::WavReader::open(&path2).expect("read multi wav");
+        assert_eq!(reader2.spec().channels, 2);
+        let samples2: Vec<i16> = reader2
+            .samples::<i16>()
+            .collect::<Result<_, _>>()
+            .expect("multi samples");
+        assert_eq!(samples2.len(), 2000);
+        let _ = std::fs::remove_file(&path2);
     }
 
     #[test]
@@ -201,22 +333,57 @@ mod tests {
             dy_m: 4.0 / 512.0,
             dt_s: 1.7e-5,
             f_max_hz: 4390.0,
-            absorption: 0.2,
+            outer_material: "コンクリート".to_string(),
+            materials_summary: "カーペット: 120 cells".to_string(),
             source_cell: (64.0, 128.0),
-            listener_cell: (400, 256),
+            listener_cells: vec![(400, 256), (100, 100)],
         };
+        let bands: Vec<BandMetrics> = crate::acoustic::OCTAVE_BANDS_HZ
+            .iter()
+            .map(|&fc| BandMetrics {
+                center_hz: fc,
+                metrics: IrMetrics {
+                    t30: Some(0.85),
+                    c80_db: Some(2.0),
+                    ..IrMetrics::default()
+                },
+                included: fc < 4390.0,
+            })
+            .collect();
+        let mk = |label: &str, t30: f32| ListenerExport {
+            label: label.to_string(),
+            broadband: IrMetrics {
+                edt: Some(0.8),
+                t20: Some(0.84),
+                t30: Some(t30),
+                c80_db: Some(1.5),
+                d50_pct: Some(42.0),
+                ts_ms: Some(95.0),
+            },
+            bands: bands.clone(),
+        };
+        let listeners = vec![mk("L1", 0.85), mk("L2", 0.75)];
+        let average = mk("average", 0.80);
         let pts = vec![(100.0, -3.0), (1000.0, 0.0)];
-        let csv = response_csv(&meta, &pts, None, &[], Some(0.85));
+        let csv = response_csv(&meta, &pts, None, &listeners, &average);
         assert!(csv.contains("# room: 6.00 m x 4.00 m"));
-        assert!(csv.contains("rt60_broadband_s: 0.850"));
+        assert!(csv.contains("# outer_material: コンクリート"));
+        assert!(csv.contains("# iso_metrics_broadband: metric, L1, L2, average"));
+        assert!(csv.contains("#   T30_RT60_s: 0.850, 0.750, 0.800"));
+        assert!(csv.contains("# band_T30_s: band_Hz, L1, L2, average"));
+        assert!(csv.contains("# listener 1 L1 cell (400, 256):"));
+        assert!(csv.contains("# listener 2 L2 cell (100, 100):"));
         assert!(csv.contains("freq_hz,db\n"));
         assert!(csv.contains("1000.00,0.000"));
-        let csv_ref = response_csv(&meta, &pts, Some(&pts), &[], None);
+        let csv_ref = response_csv(&meta, &pts, Some(&pts), &listeners, &average);
         assert!(csv_ref.contains("freq_hz,db,reference_db"));
 
         let wcsv = waveform_csv(&[0.0, 0.5, -0.5], 0.001);
-        assert!(wcsv.starts_with("time_s,pressure\n"));
+        assert!(wcsv.starts_with("time_s,listener1\n"));
         assert!(wcsv.contains("0.001000,0.500000"));
+        let wcsv2 = waveform_csv_multi(&[&[0.0, 0.5], &[1.0, -1.0, 0.25]], 0.001);
+        assert!(wcsv2.starts_with("time_s,listener1,listener2\n"));
+        assert!(wcsv2.contains("0.002000,0.000000,0.250000"));
     }
 
     #[test]

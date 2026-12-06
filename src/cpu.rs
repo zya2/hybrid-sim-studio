@@ -179,6 +179,46 @@ pub struct CpuFluidSim {
     divergence: Vec<f32>,
     curl: Vec<f32>,
     obstacle: Vec<f32>,
+    /// Tracer particles advected by the velocity field (v0.5).
+    particles: Vec<CpuParticle>,
+    /// Frame counter feeding the respawn hash.
+    particle_frame: u32,
+}
+
+/// One tracer particle (CPU mirror of the GPU vec4 layout:
+/// position, age, last sampled speed).
+#[derive(Clone, Copy, Debug)]
+pub struct CpuParticle {
+    pub pos: [f32; 2],
+    pub age: f32,
+    pub speed: f32,
+}
+
+/// Deterministic hash -> [0, 1) for particle respawn positions.
+/// Same integer hash as fluid_particles.wgsl.
+fn particle_hash01(seed: u32, frame: u32, salt: u32) -> f32 {
+    let mut h = seed
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(frame.wrapping_mul(0x85EB_CA6B))
+        .wrapping_add(salt.wrapping_mul(0x27D4_EB2F));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Particle colour: white, or a blue->red speed ramp
+/// (t = clamp(speed / 60)). Mirrors fluid_particle_draw.wgsl.
+pub fn particle_color(speed: f32, by_speed: bool) -> [u8; 3] {
+    if !by_speed {
+        return [255, 255, 255];
+    }
+    let t = (speed / 60.0).clamp(0.0, 1.0);
+    [
+        to_byte(0.2 + 0.8 * t),
+        to_byte(0.4 + 0.3 * (1.0 - t)),
+        to_byte(1.0 - 0.9 * t),
+    ]
 }
 
 impl CpuFluidSim {
@@ -195,6 +235,8 @@ impl CpuFluidSim {
             divergence: vec![0.0; n],
             curl: vec![0.0; n],
             obstacle: vec![0.0; n],
+            particles: Vec::new(),
+            particle_frame: 0,
         }
     }
 
@@ -222,6 +264,103 @@ impl CpuFluidSim {
     pub fn all_finite(&self) -> bool {
         self.vel.iter().all(|v| v[0].is_finite() && v[1].is_finite())
             && self.dye.iter().all(|d| d.iter().all(|v| v.is_finite()))
+    }
+
+    /// (Re)initialise the particle set: `count` particles at
+    /// hash-random positions with staggered ages, so respawns do
+    /// not happen all at once. Mirrors the GPU initial buffer.
+    pub fn reset_particles(&mut self, count: usize) {
+        let (w, h) = (self.width as f32, self.height as f32);
+        self.particles = (0..count)
+            .map(|i| CpuParticle {
+                pos: [
+                    particle_hash01(i as u32, 0, 0) * w,
+                    particle_hash01(i as u32, 0, 1) * h,
+                ],
+                age: particle_hash01(i as u32, 0, 2) * 2.0,
+                speed: 0.0,
+            })
+            .collect();
+    }
+
+    /// Current particle count.
+    #[allow(dead_code)]
+    pub fn particle_count(&self) -> usize {
+        self.particles.len()
+    }
+
+    /// Read-only particle access (tests / diagnostics).
+    #[allow(dead_code)]
+    pub fn particles(&self) -> &[CpuParticle] {
+        &self.particles
+    }
+
+    /// Overwrite one particle (tests / diagnostics).
+    #[allow(dead_code)]
+    pub fn set_particle(&mut self, i: usize, pos: [f32; 2], age: f32) {
+        if let Some(p) = self.particles.get_mut(i) {
+            p.pos = pos;
+            p.age = age;
+        }
+    }
+
+    /// Set a uniform velocity field (tests / diagnostics).
+    #[allow(dead_code)]
+    pub fn set_uniform_velocity(&mut self, vx: f32, vy: f32) {
+        self.vel.par_iter_mut().for_each(|v| *v = [vx, vy]);
+    }
+
+    /// Advance the particles by one fluid step: RK2 (midpoint)
+    /// advection with bilinear velocity sampling, age += dt.
+    /// Particles older than `lifetime`, outside the domain, or
+    /// inside an obstacle respawn at a hash-random position
+    /// (seed = particle index, frame = step counter).
+    pub fn advect_particles(&mut self, dt: f32, lifetime: f32) {
+        if self.particles.is_empty() {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        let (wf, hf) = (w as f32, h as f32);
+        let frame = self.particle_frame;
+        let vel = &self.vel;
+        let obstacle = &self.obstacle;
+        self.particles
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, p)| {
+                let k1 = sample2(vel, p.pos[0], p.pos[1], w, h);
+                let mid = [p.pos[0] + 0.5 * dt * k1[0], p.pos[1] + 0.5 * dt * k1[1]];
+                let k2 = sample2(vel, mid[0], mid[1], w, h);
+                p.pos[0] += dt * k2[0];
+                p.pos[1] += dt * k2[1];
+                p.speed = (k2[0] * k2[0] + k2[1] * k2[1]).sqrt();
+                p.age += dt;
+                let out = p.pos[0] < 0.0 || p.pos[0] >= wf || p.pos[1] < 0.0 || p.pos[1] >= hf;
+                let in_wall = !out
+                    && obstacle[clamp_idx(p.pos[0] as i32, p.pos[1] as i32, w, h)] > 0.5;
+                if p.age > lifetime || out || in_wall {
+                    // Respawn: try a few hash salts to avoid walls.
+                    let mut placed = false;
+                    for salt in 0..4u32 {
+                        let nx = particle_hash01(i as u32, frame, salt * 2) * wf;
+                        let ny = particle_hash01(i as u32, frame, salt * 2 + 1) * hf;
+                        if obstacle[clamp_idx(nx as i32, ny as i32, w, h)] <= 0.5 {
+                            p.pos = [nx, ny];
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if !placed {
+                        p.pos = [
+                            particle_hash01(i as u32, frame, 0) * wf,
+                            particle_hash01(i as u32, frame, 1) * hf,
+                        ];
+                    }
+                    p.age = 0.0;
+                    p.speed = 0.0;
+                }
+            });
+        self.particle_frame = self.particle_frame.wrapping_add(1);
     }
 
     /// One step, mirroring the fluid WGSL pass order in fluid.rs:
@@ -425,8 +564,10 @@ impl CpuFluidSim {
         }
     }
 
-    /// Colour mapping matching fluid_display.wgsl (dye rgb, grey walls).
-    pub fn render_rgba(&self, out: &mut Vec<u8>) {
+    /// Colour mapping matching fluid_display.wgsl (dye rgb, grey
+    /// walls), with the tracer particles stamped on top as bright
+    /// points when enabled.
+    pub fn render_rgba(&self, out: &mut Vec<u8>, particles_on: bool, color_by_speed: bool) {
         out.resize((self.width * self.height * 4) as usize, 0);
         out.par_chunks_mut(4)
             .enumerate()
@@ -443,15 +584,34 @@ impl CpuFluidSim {
                 }
                 px[3] = 255;
             });
+        if particles_on {
+            for p in &self.particles {
+                let x = p.pos[0].floor() as i32;
+                let y = p.pos[1].floor() as i32;
+                if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+                    continue;
+                }
+                let i = (y as usize * self.width as usize + x as usize) * 4;
+                let c = particle_color(p.speed, color_by_speed);
+                out[i] = c[0];
+                out[i + 1] = c[1];
+                out[i + 2] = c[2];
+                out[i + 3] = 255;
+            }
+        }
     }
 }
 
 // ---------------------------------------------------------------- Acoustic
 
 /// CPU FDTD acoustic solver mirroring src/shaders/acoustic.wgsl:
-/// leapfrog wave update with the physical Courant number, plus the
-/// simple absorption model — cells adjacent to an obstacle or to the
-/// outer boundary are multiplied by (1 - 0.5*absorption) each step.
+/// leapfrog wave update with the physical per-axis coefficients,
+/// plus the v0.5 2-band material boundary loss — free cells next to
+/// a wall (or on the outer boundary) run their new pressure
+/// through the one-pole low/high split of `boundary_filter_step`
+/// with the neighbouring wall material's (alpha_low, alpha_high).
+/// When a cell touches several walls the first found wins
+/// (left, right, down, up — same order as the shader).
 pub struct CpuAcousticSim {
     pub width: u32,
     pub height: u32,
@@ -459,29 +619,119 @@ pub struct CpuAcousticSim {
     prev: Vec<f32>,
     next: Vec<f32>,
     obstacle: Vec<f32>,
+    /// Material id per cell (only obstacle cells are read).
+    material_map: Vec<u8>,
+    /// (alpha_low, alpha_high) per material id.
+    materials: Vec<(f32, f32)>,
+    /// Material id applied at the outer boundary.
+    outer_material: usize,
+    /// Precomputed boundary alphas per cell; None = not a boundary
+    /// cell. Rebuilt whenever obstacles/materials change.
+    boundary: Vec<Option<(f32, f32)>>,
+    /// One-pole filter state per cell (boundary cells only).
+    filter_state: Vec<f32>,
 }
 
 impl CpuAcousticSim {
     pub fn new(width: u32, height: u32) -> Self {
         let n = (width * height) as usize;
-        Self {
+        let mut sim = Self {
             width,
             height,
             curr: vec![0.0; n],
             prev: vec![0.0; n],
             next: vec![0.0; n],
             obstacle: vec![0.0; n],
-        }
+            material_map: vec![0; n],
+            materials: crate::acoustic::material_presets()
+                .iter()
+                .map(|m| (m.alpha_low(), m.alpha_high()))
+                .collect(),
+            outer_material: 0,
+            boundary: vec![None; n],
+            filter_state: vec![0.0; n],
+        };
+        sim.recompute_boundary();
+        sim
     }
 
     pub fn set_obstacles(&mut self, data: &[f32]) {
         self.obstacle.copy_from_slice(data);
+        self.recompute_boundary();
+    }
+
+    /// Set the per-cell material ids (same length as the grid).
+    pub fn set_material_map(&mut self, data: &[u8]) {
+        if data.len() == self.material_map.len() {
+            self.material_map.copy_from_slice(data);
+            self.recompute_boundary();
+        }
+    }
+
+    /// Set the material table ((alpha_low, alpha_high) per id) and
+    /// the material id used at the outer boundary.
+    pub fn set_materials(&mut self, table: Vec<(f32, f32)>, outer_material: usize) {
+        if !table.is_empty() {
+            self.materials = table;
+            self.outer_material = outer_material.min(self.materials.len() - 1);
+            self.recompute_boundary();
+        }
+    }
+
+    /// Rebuild the per-cell boundary alphas from the current
+    /// obstacle/material state.
+    fn recompute_boundary(&mut self) {
+        let (w, h) = (self.width, self.height);
+        let obstacle = &self.obstacle;
+        let material_map = &self.material_map;
+        let materials = &self.materials;
+        let outer = materials
+            .get(self.outer_material)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let alpha_of = |id: u8| -> (f32, f32) {
+            materials.get(id as usize).copied().unwrap_or((0.0, 0.0))
+        };
+        self.boundary
+            .par_chunks_mut(w as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let y = y as i32;
+                for (x, out) in row.iter_mut().enumerate() {
+                    let x = x as i32;
+                    let i = clamp_idx(x, y, w, h);
+                    if obstacle[i] > 0.5 {
+                        *out = None;
+                        continue;
+                    }
+                    // Neighbour order: left, right, down, up (as WGSL).
+                    let mut found: Option<(f32, f32)> = None;
+                    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                        let ni = clamp_idx(nx, ny, w, h);
+                        if obstacle[ni] > 0.5 {
+                            found = Some(alpha_of(material_map[ni]));
+                            break;
+                        }
+                    }
+                    *out = match found {
+                        Some(a) => Some(a),
+                        None => {
+                            if x == 0 || y == 0 || x == w as i32 - 1 || y == h as i32 - 1 {
+                                Some(outer)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                }
+            });
     }
 
     pub fn clear(&mut self) {
         for buf in [&mut self.curr, &mut self.prev, &mut self.next] {
             buf.par_iter_mut().for_each(|v| *v = 0.0);
         }
+        self.filter_state.par_iter_mut().for_each(|v| *v = 0.0);
     }
 
     pub fn probe(&self, x: u32, y: u32) -> f32 {
@@ -502,12 +752,16 @@ impl CpuAcousticSim {
         let curr = &self.curr;
         let prev = &self.prev;
         let obstacle = &self.obstacle;
+        let boundary = &self.boundary;
         let (coef_x, coef_y) = (params.coef_x, params.coef_y);
-        let loss = 1.0 - 0.5 * params.absorption;
+        let filter_k = params.filter_k;
+        // filter_state is updated in place alongside `next`: zip the
+        // two row-chunk iterators so each thread owns its rows.
         self.next
             .par_chunks_mut(w as usize)
+            .zip(self.filter_state.par_chunks_mut(w as usize))
             .enumerate()
-            .for_each(|(y, row)| {
+            .for_each(|(y, (row, srow))| {
                 let y = y as i32;
                 for (x, out) in row.iter_mut().enumerate() {
                     let x = x as i32;
@@ -536,18 +790,14 @@ impl CpuAcousticSim {
                         let r2 = (params.osc_radius * params.osc_radius).max(1.0);
                         v += params.osc_value * (-(dx * dx + dy * dy) / r2).exp();
                     }
-                    if params.absorption > 0.0 {
-                        let boundary = x == 0
-                            || y == 0
-                            || x == w as i32 - 1
-                            || y == h as i32 - 1
-                            || obstacle[clamp_idx(x - 1, y, w, h)] > 0.5
-                            || obstacle[clamp_idx(x + 1, y, w, h)] > 0.5
-                            || obstacle[clamp_idx(x, y - 1, w, h)] > 0.5
-                            || obstacle[clamp_idx(x, y + 1, w, h)] > 0.5;
-                        if boundary {
-                            v *= loss;
-                        }
+                    if let Some((alpha_low, alpha_high)) = boundary[i] {
+                        v = crate::acoustic::boundary_filter_step(
+                            &mut srow[x as usize],
+                            v,
+                            filter_k,
+                            alpha_low,
+                            alpha_high,
+                        );
                     }
                     *out = v;
                 }
@@ -662,9 +912,53 @@ mod tests {
         assert!(sim.total_dye() > 0.0, "dye persists (dissipation < 1 but > 0)");
 
         let mut rgba = Vec::new();
-        sim.render_rgba(&mut rgba);
+        sim.render_rgba(&mut rgba, false, true);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert!(rgba.chunks(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+    }
+
+    #[test]
+    fn particles_advect_in_uniform_field_and_conserve_count() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuFluidSim::new(w, h);
+        sim.reset_particles(100);
+        assert_eq!(sim.particle_count(), 100);
+        sim.set_uniform_velocity(10.0, -5.0);
+        sim.set_particle(0, [32.0, 32.0], 0.0);
+        let dt = 0.016f32;
+        let steps = 100;
+        for _ in 0..steps {
+            sim.advect_particles(dt, 1e9); // lifetime huge: no respawn
+        }
+        // RK2 is exact for a uniform field: displacement = v*dt*N.
+        let p0 = sim.particles()[0];
+        let expected = [32.0 + 10.0 * dt * steps as f32, 32.0 - 5.0 * dt * steps as f32];
+        assert!(
+            (p0.pos[0] - expected[0]).abs() < 1e-3 && (p0.pos[1] - expected[1]).abs() < 1e-3,
+            "particle 0 at {:?}, expected {:?}",
+            p0.pos,
+            expected
+        );
+        assert_eq!(sim.particle_count(), 100, "count conserved without respawn");
+
+        // Short lifetime forces respawns; count is still conserved
+        // and every particle stays finite and inside the domain.
+        for _ in 0..50 {
+            sim.advect_particles(dt, 0.05);
+        }
+        assert_eq!(sim.particle_count(), 100, "count conserved across respawn");
+        assert!(sim.particles().iter().all(|p| {
+            p.pos[0].is_finite()
+                && p.pos[1].is_finite()
+                && p.pos[0] >= 0.0
+                && p.pos[0] < w as f32
+                && p.pos[1] >= 0.0
+                && p.pos[1] < h as f32
+        }));
+        // Rendering with particles on produces bright points.
+        let mut rgba = Vec::new();
+        sim.render_rgba(&mut rgba, true, false);
+        assert!(rgba.chunks(4).any(|px| px[0] == 255 && px[1] == 255 && px[2] == 255));
     }
 
     #[test]
@@ -691,14 +985,23 @@ mod tests {
     }
 
     #[test]
-    fn acoustic_absorption_reduces_energy() {
+    fn acoustic_material_absorption_reduces_energy() {
         let (w, h) = (64u32, 64u32);
-        let run = |absorption: f32| -> f64 {
+        let presets = crate::acoustic::material_presets();
+        let table: Vec<(f32, f32)> = presets
+            .iter()
+            .map(|m| (m.alpha_low(), m.alpha_high()))
+            .collect();
+        let run = |outer_material: usize| -> f64 {
             let mut sim = CpuAcousticSim::new(w, h);
+            sim.set_materials(table.clone(), outer_material);
+            let g = crate::acoustic::acoustic_grid_params(5.0, w);
             let mut p = AcousticParams::default();
             p.width = w;
             p.height = h;
-            p.absorption = absorption;
+            p.coef_x = g.coef_x;
+            p.coef_y = g.coef_y;
+            p.filter_k = crate::acoustic::boundary_filter_k(g.dt_s);
             // Single pulse at the centre on the first step.
             p.inject_x = 32.0;
             p.inject_y = 32.0;
@@ -711,12 +1014,123 @@ mod tests {
             }
             sim.energy()
         };
-        let e_free = run(0.0);
-        let e_abs = run(0.8);
-        assert!(e_free > 0.0, "pulse must put energy into the field");
+        // Material 7 = 完全反射 (alpha 0/0), 6 = 完全吸収 (alpha 1/1).
+        let e_reflective = run(7);
+        let e_absorbing = run(6);
+        assert!(e_reflective > 0.0, "pulse must put energy into the field");
         assert!(
-            e_abs < e_free,
-            "absorption 0.8 energy ({e_abs}) must be strictly less than absorption 0.0 ({e_free})"
+            e_absorbing < e_reflective,
+            "fully-absorbing boundary energy ({e_absorbing}) must be strictly less than reflective ({e_reflective})"
+        );
+        // Fully reflective material == no boundary loss (the v0.4
+        // absorption=0 behaviour): with alpha 0/0 the filter is an
+        // exact no-op, so the energy must match a run whose material
+        // table is all zeros bit-for-bit.
+        let e_zero_table = {
+            let mut sim = CpuAcousticSim::new(w, h);
+            sim.set_materials(vec![(0.0, 0.0)], 0);
+            let g = crate::acoustic::acoustic_grid_params(5.0, w);
+            let mut p = AcousticParams::default();
+            p.width = w;
+            p.height = h;
+            p.coef_x = g.coef_x;
+            p.coef_y = g.coef_y;
+            p.filter_k = crate::acoustic::boundary_filter_k(g.dt_s);
+            p.inject_x = 32.0;
+            p.inject_y = 32.0;
+            p.inject_strength = 2.0;
+            p.inject_radius = 4.0;
+            sim.step(&p);
+            p.inject_strength = 0.0;
+            for _ in 0..400 {
+                sim.step(&p);
+            }
+            sim.energy()
+        };
+        assert!(
+            (e_reflective - e_zero_table).abs() / e_zero_table < 1e-9,
+            "reflective material must equal zero-loss: {e_reflective} vs {e_zero_table}"
+        );
+    }
+
+    #[test]
+    fn carpet_wall_decays_high_band_faster_than_low_band() {
+        // 2 m room at 256: dx = 7.81 mm, f_max ≈ 4390 Hz so the
+        // 4 kHz band is representable. Outer boundary = carpet
+        // (alpha_low 0.04, alpha_high 0.625). Record the listener
+        // IR after a pulse and compare per-band decay: the 4 kHz
+        // band's late/early energy ratio must be smaller than the
+        // 125 Hz band's (and its T30 shorter when both measurable).
+        let grid = 256u32;
+        let g = crate::acoustic::acoustic_grid_params_rect(2.0, 2.0, grid);
+        assert!(g.f_max_hz > 4000.0, "f_max = {}", g.f_max_hz);
+        let presets = crate::acoustic::material_presets();
+        let table: Vec<(f32, f32)> = presets
+            .iter()
+            .map(|m| (m.alpha_low(), m.alpha_high()))
+            .collect();
+        let listener = (192u32, 100u32);
+        let steps = 8000;
+        let record_ir = |outer_material: usize| -> Vec<f32> {
+            let mut sim = CpuAcousticSim::new(grid, grid);
+            sim.set_materials(table.clone(), outer_material);
+            let mut p = AcousticParams::default();
+            p.width = grid;
+            p.height = grid;
+            p.coef_x = g.coef_x;
+            p.coef_y = g.coef_y;
+            p.filter_k = crate::acoustic::boundary_filter_k(g.dt_s);
+            p.inject_x = 64.0;
+            p.inject_y = 128.0;
+            p.inject_strength = 2.0;
+            p.inject_radius = 3.0;
+            let mut ir = Vec::with_capacity(steps);
+            for s in 0..steps {
+                if s > 0 {
+                    p.inject_strength = 0.0;
+                }
+                sim.step(&p);
+                ir.push(sim.probe(listener.0, listener.1));
+            }
+            ir
+        };
+        let fs = g.sample_rate_hz;
+        let band_ratio = |ir: &[f32], fc: f32| -> f32 {
+            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+            let filtered =
+                crate::acoustic::bandpass_filter(ir, fs, fc * inv_sqrt2, fc / inv_sqrt2);
+            let third = filtered.len() / 3;
+            let e = |slice: &[f32]| -> f64 {
+                slice.iter().map(|v| (*v as f64) * (*v as f64)).sum()
+            };
+            let early = e(&filtered[..third]);
+            let late = e(&filtered[2 * third..]);
+            (late / early.max(1e-30)) as f32
+        };
+        let ir_carpet = record_ir(4); // 4 = カーペット
+        let ir_reflective = record_ir(7); // 7 = 完全反射
+        let ratio_125 = band_ratio(&ir_carpet, 125.0);
+        let ratio_4k = band_ratio(&ir_carpet, 4000.0);
+        assert!(
+            ratio_4k < ratio_125,
+            "4 kHz band must decay faster than 125 Hz with carpet: ratios {ratio_4k} vs {ratio_125}"
+        );
+        // Frequency dependence proper: carpet suppresses the 4 kHz
+        // late energy (relative to the reflective room) much more
+        // than the 125 Hz late energy. (Band T30s are not asserted
+        // here: at this record length the Schroeder -5..-35 slope
+        // is dominated by geometric spreading, which is
+        // frequency-independent; the late-energy ratio is the
+        // robust observable for the boundary absorption.)
+        let reduction_125 = ratio_125 / band_ratio(&ir_reflective, 125.0).max(1e-30);
+        let reduction_4k = ratio_4k / band_ratio(&ir_reflective, 4000.0).max(1e-30);
+        assert!(
+            reduction_4k < reduction_125,
+            "carpet must suppress 4 kHz more than 125 Hz: reduction factors {reduction_4k} vs {reduction_125}"
+        );
+        assert!(
+            reduction_4k < 1.0,
+            "carpet 4 kHz late energy must be below the reflective room's: factor {reduction_4k}"
         );
     }
 }

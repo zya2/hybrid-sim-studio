@@ -110,3 +110,10 @@ pub fn dispatch<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::Comput
     pass.set_bind_group(0, bg, &[]);
     pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
 }
+
+/// 1D dispatch for per-particle kernels (@workgroup_size(256)).
+pub fn dispatch_1d<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, count: u32) {
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[]);
+    pass.dispatch_workgroups(count.div_ceil(256).max(1), 1, 1);
+}

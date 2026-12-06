@@ -1,5 +1,5 @@
 //! Acoustic module (v0.3): physically-grounded 2D FDTD wave simulation
-//! plus CPU-side analysis (FFT frequency response, Schroeder RT60).
+//! plus CPU-side analysis (FFT frequency response, ISO 3382 metrics).
 //!
 //! Physics (see DESIGN.md for the full write-up):
 //! - Rectangular room of `room_width_m` x `room_height_m` metres mapped
@@ -20,9 +20,13 @@
 //!   step (CPU: directly; GPU: into an on-device ring buffer that the
 //!   shader writes and the CPU reads back on demand).
 //!
-//! Absorption is a simple energy-loss boundary model (boundary-adjacent
-//! cells are multiplied by (1 - 0.5*absorption) per step), NOT a full
-//! impedance / angle-dependent model. See DESIGN.md.
+//! Absorption (v0.5): each wall cell carries a material with
+//! octave-band absorption coefficients. The boundary model is a
+//! 2-band approximation of that 6-band table: boundary-adjacent
+//! cells split the pressure into low/high parts with a one-pole
+//! filter (fc = 500 Hz) and lose amplitude in proportion to
+//! alpha_low / alpha_high. It is NOT a full impedance /
+//! angle-dependent model. See DESIGN.md.
 
 use std::sync::mpsc::channel;
 
@@ -96,6 +100,82 @@ pub fn acoustic_grid_params_rect(room_width_m: f32, room_height_m: f32, grid: u3
 #[allow(dead_code)]
 pub fn acoustic_grid_params(room_width_m: f32, grid: u32) -> AcousticGrid {
     acoustic_grid_params_rect(room_width_m, room_width_m, grid)
+}
+
+// ------------------------------------------------------------------
+// Materials with frequency-dependent absorption (v0.5)
+// ------------------------------------------------------------------
+
+/// Maximum number of simultaneous listeners (ISO 3382 spatial
+/// averaging uses several positions; the app supports up to 4).
+pub const MAX_LISTENERS: usize = 4;
+
+/// Crossover frequency of the one-pole low/high split used by the
+/// boundary filter (Hz).
+pub const BOUNDARY_FILTER_FC_HZ: f32 = 500.0;
+
+/// Index of the editable custom material in `material_presets()`.
+pub const CUSTOM_MATERIAL_INDEX: usize = 8;
+
+/// A wall material: octave-band absorption coefficients at
+/// 125 / 250 / 500 / 1k / 2k / 4k Hz. Preset values are
+/// representative published figures (代表値), not a specific
+/// product's measured data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Material {
+    pub name: String,
+    pub alpha: [f32; 6],
+}
+
+impl Material {
+    /// Low-band absorption used by the 2-band boundary model:
+    /// mean of the 125 Hz and 250 Hz coefficients.
+    pub fn alpha_low(&self) -> f32 {
+        (self.alpha[0] + self.alpha[1]) * 0.5
+    }
+
+    /// High-band absorption used by the 2-band boundary model:
+    /// mean of the 2 kHz and 4 kHz coefficients.
+    pub fn alpha_high(&self) -> f32 {
+        (self.alpha[4] + self.alpha[5]) * 0.5
+    }
+}
+
+/// The built-in material table. The last entry (index
+/// CUSTOM_MATERIAL_INDEX) is the user-editable custom material.
+pub fn material_presets() -> Vec<Material> {
+    let m = |name: &str, alpha: [f32; 6]| Material {
+        name: name.to_string(),
+        alpha,
+    };
+    vec![
+        m("コンクリート", [0.01, 0.01, 0.02, 0.02, 0.02, 0.03]),
+        m("ガラス", [0.35, 0.25, 0.18, 0.12, 0.07, 0.04]),
+        m("木質パネル", [0.15, 0.11, 0.10, 0.07, 0.06, 0.07]),
+        m("石膏ボード", [0.29, 0.10, 0.05, 0.04, 0.07, 0.09]),
+        m("カーペット", [0.02, 0.06, 0.14, 0.37, 0.60, 0.65]),
+        m("吸音パネル50mm", [0.20, 0.65, 0.95, 1.00, 1.00, 1.00]),
+        m("完全吸収（開口）", [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        m("完全反射", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        m("カスタム", [0.2, 0.2, 0.2, 0.2, 0.2, 0.2]),
+    ]
+}
+
+/// One-pole lowpass coefficient for the boundary filter:
+/// k = 1 - exp(-2*pi*fc*dt), fc = BOUNDARY_FILTER_FC_HZ.
+pub fn boundary_filter_k(dt_s: f32) -> f32 {
+    1.0 - (-std::f32::consts::TAU * BOUNDARY_FILTER_FC_HZ * dt_s).exp()
+}
+
+/// One step of the 2-band boundary loss (CPU mirror of the WGSL in
+/// acoustic.wgsl): split `p` into low/high parts via the one-pole
+/// state `s`, then subtract half the alpha-weighted sum. With
+/// alpha_low = alpha_high = 0 this returns `p` unchanged.
+pub fn boundary_filter_step(state: &mut f32, p: f32, k: f32, alpha_low: f32, alpha_high: f32) -> f32 {
+    *state += k * (p - *state);
+    let p_low = *state;
+    let p_high = p - *state;
+    p - 0.5 * (alpha_low * p_low + alpha_high * p_high)
 }
 
 // ------------------------------------------------------------------
@@ -188,17 +268,9 @@ fn fft_magnitudes(signal: &[f32], sample_rate: f32) -> (Vec<f32>, Vec<f32>) {
     (freqs, mags)
 }
 
-/// Frequency response as graph points: log-spaced bins between `f_lo`
-/// and `f_hi`, each holding the peak magnitude in its band, in dB
-/// relative to the overall peak (0 dB = strongest bin).
-pub fn response_graph_points(
-    signal: &[f32],
-    sample_rate: f32,
-    f_lo: f32,
-    f_hi: f32,
-    points: usize,
-) -> Vec<(f32, f32)> {
-    let (freqs, mags) = fft_magnitudes(signal, sample_rate);
+/// Bin FFT magnitudes into log-spaced graph points (peak per band,
+/// dB relative to the overall peak).
+fn bin_response(freqs: &[f32], mags: &[f32], f_lo: f32, f_hi: f32, points: usize) -> Vec<(f32, f32)> {
     if freqs.is_empty() || points == 0 || f_hi <= f_lo {
         return Vec::new();
     }
@@ -224,6 +296,56 @@ pub fn response_graph_points(
     out
 }
 
+/// Frequency response as graph points: log-spaced bins between `f_lo`
+/// and `f_hi`, each holding the peak magnitude in its band, in dB
+/// relative to the overall peak (0 dB = strongest bin).
+pub fn response_graph_points(
+    signal: &[f32],
+    sample_rate: f32,
+    f_lo: f32,
+    f_hi: f32,
+    points: usize,
+) -> Vec<(f32, f32)> {
+    let (freqs, mags) = fft_magnitudes(signal, sample_rate);
+    bin_response(&freqs, &mags, f_lo, f_hi, points)
+}
+
+/// Spatially averaged frequency response over several listeners:
+/// the squared FFT magnitudes are averaged bin by bin (energy
+/// average, the ISO 3382 way to combine positions), then binned
+/// like `response_graph_points`. All signals must come from the
+/// same run (same length); shorter ones are truncated to the
+/// shortest length.
+pub fn energy_average_response(
+    signals: &[&[f32]],
+    sample_rate: f32,
+    f_lo: f32,
+    f_hi: f32,
+    points: usize,
+) -> Vec<(f32, f32)> {
+    let usable: Vec<&[f32]> = signals.iter().copied().filter(|s| s.len() >= 16).collect();
+    if usable.is_empty() {
+        return Vec::new();
+    }
+    if usable.len() == 1 {
+        return response_graph_points(usable[0], sample_rate, f_lo, f_hi, points);
+    }
+    let len = usable.iter().map(|s| s.len()).min().unwrap_or(0);
+    let (freqs, mut avg_sq) = {
+        let (f, m) = fft_magnitudes(&usable[0][..len], sample_rate);
+        (f, m.iter().map(|v| v * v).collect::<Vec<f32>>())
+    };
+    for sig in &usable[1..] {
+        let (_, mags) = fft_magnitudes(&sig[..len], sample_rate);
+        for (acc, &m) in avg_sq.iter_mut().zip(mags.iter()) {
+            *acc += m * m;
+        }
+    }
+    let n = usable.len() as f32;
+    let mags: Vec<f32> = avg_sq.iter().map(|v| (v / n).sqrt()).collect();
+    bin_response(&freqs, &mags, f_lo, f_hi, points)
+}
+
 /// Frequency of the strongest FFT bin inside [f_lo, f_hi], if any.
 /// (Analysis helper; exercised by the unit tests.)
 #[allow(dead_code)]
@@ -240,20 +362,13 @@ pub fn peak_frequency(signal: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) ->
     best.map(|(f, _)| f)
 }
 
-/// RT60 estimate from an impulse response via Schroeder integration.
-///
-/// Builds the energy decay curve E(t) = integral from t to end of p^2,
-/// converts to dB, finds the times where the curve crosses -5 dB and
-/// -35 dB (linear interpolation), and extrapolates that slope to
-/// -60 dB: T60 = (t_-35 - t_-5) * (60/30). Returns None when the IR
-/// never decays to -35 dB (insufficient decay / too short / silent),
-/// so the UI can say "測定不可（減衰不足）" instead of inventing a
-/// number.
-pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
-    if ir.len() < 64 || sample_rate <= 0.0 {
+/// Schroeder energy decay curve in dB: E(t) = integral from t to the
+/// end of p^2, normalised to 0 dB at t = 0. None for silent or
+/// too-short input.
+fn schroeder_db(ir: &[f32]) -> Option<Vec<f32>> {
+    if ir.len() < 64 {
         return None;
     }
-    // Schroeder backward integration of the squared pressure.
     let n = ir.len();
     let mut edc = vec![0.0f64; n];
     let mut acc = 0.0f64;
@@ -265,30 +380,145 @@ pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
         return None;
     }
     let e0 = edc[0];
-    let db: Vec<f32> = edc
-        .iter()
-        .map(|&e| 10.0 * (e / e0).max(1e-12).log10() as f32)
-        .collect();
-    let cross_time = |target_db: f32| -> Option<f32> {
-        for i in 1..n {
-            if db[i] <= target_db {
-                let (d0, d1) = (db[i - 1], db[i]);
-                let frac = if (d1 - d0).abs() > f32::EPSILON {
-                    (target_db - d0) / (d1 - d0)
-                } else {
-                    0.0
-                };
-                return Some((i as f32 - 1.0 + frac) / sample_rate);
-            }
+    Some(
+        edc.iter()
+            .map(|&e| 10.0 * (e / e0).max(1e-12).log10() as f32)
+            .collect(),
+    )
+}
+
+/// Time (seconds) at which a dB decay curve first crosses
+/// `target_db` (negative), linearly interpolated between samples.
+fn cross_time(db: &[f32], sample_rate: f32, target_db: f32) -> Option<f32> {
+    for i in 1..db.len() {
+        if db[i] <= target_db {
+            let (d0, d1) = (db[i - 1], db[i]);
+            let frac = if (d1 - d0).abs() > f32::EPSILON {
+                (target_db - d0) / (d1 - d0)
+            } else {
+                0.0
+            };
+            return Some((i as f32 - 1.0 + frac) / sample_rate);
         }
-        None
-    };
-    let t5 = cross_time(-5.0)?;
-    let t35 = cross_time(-35.0)?;
-    if t35 <= t5 {
+    }
+    None
+}
+
+/// Reverberation time from the EDC slope between two dB levels,
+/// extrapolated to -60 dB: T = (t_hi - t_lo) * 60 / (lo - hi)
+/// with lo/hi given as positive depths (e.g. 5 and 35 for T30).
+fn decay_time(db: &[f32], sample_rate: f32, lo_db: f32, hi_db: f32) -> Option<f32> {
+    let t_lo = cross_time(db, sample_rate, -lo_db)?;
+    let t_hi = cross_time(db, sample_rate, -hi_db)?;
+    if t_hi <= t_lo {
         return None;
     }
-    Some((t35 - t5) * 2.0)
+    Some((t_hi - t_lo) * 60.0 / (hi_db - lo_db))
+}
+
+/// RT60 estimate from an impulse response via Schroeder integration
+/// (the ISO 3382 T30: -5..-35 dB slope extrapolated to -60 dB).
+/// Returns None when the IR never decays to -35 dB, so the UI can
+/// say "測定不可（減衰不足）" instead of inventing a number.
+/// (Kept as the named RT60 entry point; exercised by the tests.)
+#[allow(dead_code)]
+pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
+    if sample_rate <= 0.0 {
+        return None;
+    }
+    let db = schroeder_db(ir)?;
+    decay_time(&db, sample_rate, 5.0, 35.0)
+}
+
+// ------------------------------------------------------------------
+// ISO 3382 metrics (v0.5)
+// ------------------------------------------------------------------
+
+/// Room-acoustics metrics computed from one impulse response
+/// (ISO 3382-1 definitions, simplified to crossing-time slopes):
+/// - EDT: early decay time, 0..-10 dB slope x6 (s)
+/// - T20: -5..-25 dB slope x3 (s)
+/// - T30: -5..-35 dB slope x2 (s) — the classic RT60 estimate
+/// - C80: clarity, 10*log10(E[0,80ms] / E[80ms,end]) (dB)
+/// - D50: definition, E[0,50ms] / E_total x 100 (%)
+/// - Ts: centre time, sum(t*p^2)/sum(p^2) (ms)
+/// A metric is None when the IR does not support it (decay too
+/// shallow for the slope range, no late energy for C80, silence).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IrMetrics {
+    pub edt: Option<f32>,
+    pub t20: Option<f32>,
+    pub t30: Option<f32>,
+    pub c80_db: Option<f32>,
+    pub d50_pct: Option<f32>,
+    pub ts_ms: Option<f32>,
+}
+
+/// Compute all ISO metrics for one impulse response. Times are
+/// measured from the start of the record (the pulse emission).
+pub fn ir_metrics(ir: &[f32], sample_rate: f32) -> IrMetrics {
+    let mut m = IrMetrics::default();
+    if ir.len() < 64 || sample_rate <= 0.0 {
+        return m;
+    }
+    if let Some(db) = schroeder_db(ir) {
+        m.edt = cross_time(&db, sample_rate, -10.0).map(|t| t * 6.0);
+        m.t20 = decay_time(&db, sample_rate, 5.0, 25.0);
+        m.t30 = decay_time(&db, sample_rate, 5.0, 35.0);
+    }
+    let n50 = ((0.050 * sample_rate) as usize).min(ir.len());
+    let n80 = ((0.080 * sample_rate) as usize).min(ir.len());
+    let mut e_total = 0.0f64;
+    let mut e_50 = 0.0f64;
+    let mut e_80 = 0.0f64;
+    let mut moment = 0.0f64;
+    for (i, &p) in ir.iter().enumerate() {
+        let e = (p as f64) * (p as f64);
+        e_total += e;
+        if i < n50 {
+            e_50 += e;
+        }
+        if i < n80 {
+            e_80 += e;
+        }
+        moment += (i as f64 / sample_rate as f64) * e;
+    }
+    if e_total > 0.0 {
+        m.d50_pct = Some((e_50 / e_total * 100.0) as f32);
+        m.ts_ms = Some((moment / e_total * 1000.0) as f32);
+        let e_late = e_total - e_80;
+        if e_late > 0.0 && e_80 > 0.0 {
+            m.c80_db = Some((10.0 * (e_80 / e_late).log10()) as f32);
+        }
+    }
+    m
+}
+
+/// Arithmetic mean of each metric over the listeners that produced
+/// a value (ISO 3382 spatial averaging). A metric stays None only
+/// when no listener could measure it.
+pub fn average_metrics(all: &[IrMetrics]) -> IrMetrics {
+    fn mean(values: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for v in values.flatten() {
+            sum += v as f64;
+            count += 1;
+        }
+        if count > 0 {
+            Some((sum / count as f64) as f32)
+        } else {
+            None
+        }
+    }
+    IrMetrics {
+        edt: mean(all.iter().map(|m| m.edt)),
+        t20: mean(all.iter().map(|m| m.t20)),
+        t30: mean(all.iter().map(|m| m.t30)),
+        c80_db: mean(all.iter().map(|m| m.c80_db)),
+        d50_pct: mean(all.iter().map(|m| m.d50_pct)),
+        ts_ms: mean(all.iter().map(|m| m.ts_ms)),
+    }
 }
 
 // ------------------------------------------------------------------
@@ -299,17 +529,24 @@ pub fn estimate_rt60(ir: &[f32], sample_rate: f32) -> Option<f32> {
 /// reporting (Hz).
 pub const OCTAVE_BANDS_HZ: [f32; 6] = [125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
 
-/// One octave band's RT60 result.
+/// One octave band's ISO metrics.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BandRt60 {
+pub struct BandMetrics {
     /// Band centre frequency in Hz.
     pub center_hz: f32,
-    /// Estimated RT60 in seconds; None = decay insufficient
-    /// ("測定不可（減衰不足）").
-    pub rt60: Option<f32>,
+    /// Metrics of the band-filtered IR (t30 = the band RT60).
+    pub metrics: IrMetrics,
     /// False when the band centre is at/above f_max: the grid cannot
     /// represent this band, so it is excluded from the analysis.
     pub included: bool,
+}
+
+impl BandMetrics {
+    /// The band's RT60 (T30), for callers that only need that.
+    #[allow(dead_code)]
+    pub fn rt60(&self) -> Option<f32> {
+        self.metrics.t30
+    }
 }
 
 /// Zero-phase band-pass filter in the frequency domain: FFT the
@@ -347,27 +584,53 @@ pub fn bandpass_filter(signal: &[f32], sample_rate: f32, f_lo: f32, f_hi: f32) -
     buffer[..n_in].iter().map(|c| c.re * scale).collect()
 }
 
-/// RT60 per octave band: FFT-domain band-pass (edges at fc/sqrt(2) and
-/// fc*sqrt(2)) followed by the same Schroeder -5/-35 dB extrapolation
-/// as the broadband estimate. Bands whose centre is at or above
-/// `f_max_hz` are marked `included: false` and not analysed.
-pub fn octave_rt60(ir: &[f32], sample_rate: f32, f_max_hz: f32) -> Vec<BandRt60> {
+/// ISO metrics per octave band: FFT-domain band-pass (edges at
+/// fc/sqrt(2) and fc*sqrt(2)) followed by `ir_metrics` on the
+/// filtered IR. Bands whose centre is at or above `f_max_hz` are
+/// marked `included: false` and not analysed.
+pub fn octave_metrics(ir: &[f32], sample_rate: f32, f_max_hz: f32) -> Vec<BandMetrics> {
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
     OCTAVE_BANDS_HZ
         .iter()
         .map(|&fc| {
             if fc >= f_max_hz {
-                return BandRt60 {
+                return BandMetrics {
                     center_hz: fc,
-                    rt60: None,
+                    metrics: IrMetrics::default(),
                     included: false,
                 };
             }
             let filtered = bandpass_filter(ir, sample_rate, fc * inv_sqrt2, fc / inv_sqrt2);
-            BandRt60 {
+            BandMetrics {
                 center_hz: fc,
-                rt60: estimate_rt60(&filtered, sample_rate),
+                metrics: ir_metrics(&filtered, sample_rate),
                 included: true,
+            }
+        })
+        .collect()
+}
+
+/// Spatial average of per-listener band metrics (band by band).
+pub fn average_band_metrics(per_listener: &[Vec<BandMetrics>]) -> Vec<BandMetrics> {
+    OCTAVE_BANDS_HZ
+        .iter()
+        .enumerate()
+        .map(|(bi, &fc)| {
+            let included = per_listener
+                .first()
+                .and_then(|bands| bands.get(bi))
+                .map(|b| b.included)
+                .unwrap_or(false);
+            let metrics = average_metrics(
+                &per_listener
+                    .iter()
+                    .filter_map(|bands| bands.get(bi).map(|b| b.metrics))
+                    .collect::<Vec<_>>(),
+            );
+            BandMetrics {
+                center_hz: fc,
+                metrics,
+                included,
             }
         })
         .collect()
@@ -416,7 +679,9 @@ pub struct AcousticParams {
     pub coef_x: f32,
     /// Per-axis FDTD coefficient (c*dt/dy)^2 (rectangular rooms, v0.4).
     pub coef_y: f32,
-    pub absorption: f32,
+    /// One-pole coefficient of the 2-band boundary filter (v0.5):
+    /// k = 1 - exp(-2*pi*500*dt), from `boundary_filter_k`.
+    pub filter_k: f32,
     pub inject_x: f32,
     pub inject_y: f32,
     pub inject_strength: f32,
@@ -425,10 +690,19 @@ pub struct AcousticParams {
     pub osc_x: f32,
     pub osc_y: f32,
     pub osc_radius: f32,
-    pub listener_x: u32,
-    pub listener_y: u32,
+    /// Number of active listeners (1..=MAX_LISTENERS).
+    pub listener_count: u32,
+    /// Material id applied at the outer boundary.
+    pub outer_material: u32,
     pub step_index: u32,
     pub history_cap: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+    /// Listener positions as (x, y) pairs, MAX_LISTENERS entries.
+    /// Stored as two vec4s in WGSL (uniform arrays need 16-byte
+    /// stride); the flat u32 layout here matches byte for byte.
+    pub listeners: [u32; MAX_LISTENERS * 2],
 }
 
 impl Default for AcousticParams {
@@ -438,7 +712,7 @@ impl Default for AcousticParams {
             height: 0,
             coef_x: 0.405, // (0.9 / sqrt(2))^2
             coef_y: 0.405,
-            absorption: 0.0,
+            filter_k: 0.0,
             inject_x: 0.0,
             inject_y: 0.0,
             inject_strength: 0.0,
@@ -447,10 +721,24 @@ impl Default for AcousticParams {
             osc_x: 0.0,
             osc_y: 0.0,
             osc_radius: 3.0,
-            listener_x: 0,
-            listener_y: 0,
+            listener_count: 1,
+            outer_material: 0,
             step_index: 0,
             history_cap: HISTORY_CAP as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            listeners: [0; MAX_LISTENERS * 2],
+        }
+    }
+}
+
+impl AcousticParams {
+    /// Set listener `i`'s cell position.
+    pub fn set_listener(&mut self, i: usize, x: u32, y: u32) {
+        if i < MAX_LISTENERS {
+            self.listeners[i * 2] = x;
+            self.listeners[i * 2 + 1] = y;
         }
     }
 }
@@ -460,6 +748,13 @@ pub struct AcousticSim {
     pub height: u32,
     fields: [wgpu::Buffer; 3],
     obstacle: wgpu::Buffer,
+    /// Material id per cell (u32); only obstacle cells are read.
+    material_map: wgpu::Buffer,
+    /// (alpha_low, alpha_high) per material id, 16 slots.
+    materials: wgpu::Buffer,
+    /// One-pole filter state per cell (boundary cells only).
+    filter_state: wgpu::Buffer,
+    /// Listener histories: MAX_LISTENERS ring buffers back to back.
     history: wgpu::Buffer,
     uniform: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
@@ -476,7 +771,15 @@ impl AcousticSim {
             gpu::storage_buffer(device, "acoustic field 2", n * 4, true),
         ];
         let obstacle = gpu::storage_buffer(device, "acoustic obstacle", n * 4, false);
-        let history = gpu::storage_buffer(device, "acoustic history", (HISTORY_CAP as u64) * 4, true);
+        let material_map = gpu::storage_buffer(device, "acoustic material map", n * 4, false);
+        let materials = gpu::storage_buffer(device, "acoustic materials", 16 * 8, false);
+        let filter_state = gpu::storage_buffer(device, "acoustic filter state", n * 4, false);
+        let history = gpu::storage_buffer(
+            device,
+            "acoustic history",
+            (HISTORY_CAP as u64) * (MAX_LISTENERS as u64) * 4,
+            true,
+        );
         let mut params = AcousticParams::default();
         params.width = width;
         params.height = height;
@@ -493,6 +796,9 @@ impl AcousticSim {
                 gpu::buf_entry(4, false, true),
                 gpu::storage_tex_entry(5),
                 gpu::buf_entry(6, false, false),
+                gpu::buf_entry(7, true, false),
+                gpu::buf_entry(8, true, false),
+                gpu::buf_entry(9, false, false),
             ],
         );
         let pipeline = gpu::compute_pipeline(
@@ -519,6 +825,9 @@ impl AcousticSim {
                         resource: wgpu::BindingResource::TextureView(display_view),
                     },
                     wgpu::BindGroupEntry { binding: 6, resource: gpu::buf_res(&history) },
+                    wgpu::BindGroupEntry { binding: 7, resource: gpu::buf_res(&material_map) },
+                    wgpu::BindGroupEntry { binding: 8, resource: gpu::buf_res(&materials) },
+                    wgpu::BindGroupEntry { binding: 9, resource: gpu::buf_res(&filter_state) },
                 ],
             )
         });
@@ -528,6 +837,9 @@ impl AcousticSim {
             height,
             fields,
             obstacle,
+            material_map,
+            materials,
+            filter_state,
             history,
             uniform,
             pipeline,
@@ -540,11 +852,28 @@ impl AcousticSim {
         queue.write_buffer(&self.obstacle, 0, bytemuck::cast_slice(data));
     }
 
+    /// Upload the per-cell material ids (one byte per cell in the
+    /// app; widened to u32 here for the shader).
+    pub fn upload_material_map(&self, queue: &wgpu::Queue, data: &[u8]) {
+        let widened: Vec<u32> = data.iter().map(|&b| b as u32).collect();
+        queue.write_buffer(&self.material_map, 0, bytemuck::cast_slice(&widened));
+    }
+
+    /// Upload the material table as (alpha_low, alpha_high) pairs.
+    pub fn upload_materials(&self, queue: &wgpu::Queue, table: &[(f32, f32)]) {
+        let mut padded = [[0.0f32; 2]; 16];
+        for (i, &(lo, hi)) in table.iter().take(16).enumerate() {
+            padded[i] = [lo, hi];
+        }
+        queue.write_buffer(&self.materials, 0, bytemuck::cast_slice(&padded));
+    }
+
     pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
         for f in &self.fields {
             encoder.clear_buffer(f, 0, None);
         }
         encoder.clear_buffer(&self.history, 0, None);
+        encoder.clear_buffer(&self.filter_state, 0, None);
     }
 
     /// Buffer holding the current field (for probe readback).
@@ -565,14 +894,20 @@ impl AcousticSim {
         self.rotation = (self.rotation + 1) % 3;
     }
 
-    /// Read back the on-device listener history ring buffer and return
-    /// the recorded samples in chronological order. `total_steps` is
-    /// the number of steps recorded since the last clear. This blocks
-    /// until the copy completes; it is meant for the (user-triggered)
-    /// analysis action, not for per-frame use.
-    pub fn read_history(&self, device: &wgpu::Device, queue: &wgpu::Queue, total_steps: u64) -> Vec<f32> {
+    /// Read back one listener's on-device history ring buffer and
+    /// return the recorded samples in chronological order.
+    /// `total_steps` is the number of steps recorded since the last
+    /// clear. This blocks until the copy completes; it is meant for
+    /// the (user-triggered) analysis action, not for per-frame use.
+    pub fn read_history(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        listener: usize,
+        total_steps: u64,
+    ) -> Vec<f32> {
         let count = (total_steps as usize).min(HISTORY_CAP);
-        if count == 0 {
+        if count == 0 || listener >= MAX_LISTENERS {
             return Vec::new();
         }
         let bytes = (HISTORY_CAP as u64) * 4;
@@ -585,7 +920,13 @@ impl AcousticSim {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("acoustic history readback"),
         });
-        encoder.copy_buffer_to_buffer(&self.history, 0, &staging, 0, bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.history,
+            (listener as u64) * bytes,
+            &staging,
+            0,
+            bytes,
+        );
         queue.submit([encoder.finish()]);
 
         let (tx, rx) = channel();
@@ -746,7 +1087,7 @@ mod tests {
                 lcg_noise(&mut state) * (-t / tau).exp()
             })
             .collect();
-        let bands = octave_rt60(&ir, fs, 20_000.0);
+        let bands = octave_metrics(&ir, fs, 20_000.0);
         assert_eq!(bands.len(), 6);
         for fc in [500.0f32, 1000.0] {
             let band = bands
@@ -754,18 +1095,172 @@ mod tests {
                 .find(|b| b.center_hz == fc)
                 .expect("band exists");
             assert!(band.included, "{fc} Hz band must be included");
-            let est = band.rt60.expect("band RT60 must be measurable");
+            let est = band.rt60().expect("band RT60 must be measurable");
             assert!(
                 (est - t60).abs() / t60 < 0.30,
                 "{fc} Hz band RT60 = {est}, expected {t60} (±30%)"
             );
         }
         // Bands at/above f_max are excluded, not analysed.
-        let limited = octave_rt60(&ir, fs, 900.0);
+        let limited = octave_metrics(&ir, fs, 900.0);
         let b1k = limited.iter().find(|b| b.center_hz == 1000.0).unwrap();
-        assert!(!b1k.included && b1k.rt60.is_none());
+        assert!(!b1k.included && b1k.rt60().is_none());
         let b500 = limited.iter().find(|b| b.center_hz == 500.0).unwrap();
         assert!(b500.included);
+    }
+
+    #[test]
+    fn iso_metrics_c80_and_d50_from_known_energies() {
+        // Deterministic IR with exactly known energies: +-1 for the
+        // first 80 ms (p^2 = 1), +-0.5 afterwards (p^2 = 0.25).
+        let fs = 10_000.0f32;
+        let n_early = 800usize; // 80 ms
+        let n_late = 3200usize;
+        let mut ir = Vec::with_capacity(n_early + n_late);
+        for i in 0..n_early {
+            ir.push(if i % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        for i in 0..n_late {
+            ir.push(if i % 2 == 0 { 0.5 } else { -0.5 });
+        }
+        // E_early = 800, E_late = 800 -> C80 = 0 dB.
+        // E_50ms = 500, E_total = 1600 -> D50 = 31.25 %.
+        let m = ir_metrics(&ir, fs);
+        let c80 = m.c80_db.expect("C80 must be measurable");
+        assert!((c80 - 0.0).abs() <= 0.5, "C80 = {c80} dB, expected 0 ± 0.5");
+        let d50 = m.d50_pct.expect("D50 must be measurable");
+        assert!((d50 - 31.25).abs() <= 2.0, "D50 = {d50} %, expected 31.25 ± 2");
+        let ts = m.ts_ms.expect("Ts must be measurable");
+        assert!(ts > 0.0 && ts < 400.0, "Ts = {ts} ms out of range");
+        // A silent IR yields no metrics at all.
+        let silent = ir_metrics(&vec![0.0f32; 4000], fs);
+        assert_eq!(silent, IrMetrics::default());
+    }
+
+    #[test]
+    fn iso_metrics_edt_recovers_known_t60() {
+        let fs = 10_000.0f32;
+        let t60 = 0.5f32;
+        let tau = t60 / (1000f32).ln();
+        let n = (fs * 2.0) as usize;
+        let mut state = 0x2468_ACE0u32;
+        let ir: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / fs;
+                lcg_noise(&mut state) * (-t / tau).exp()
+            })
+            .collect();
+        let m = ir_metrics(&ir, fs);
+        let edt = m.edt.expect("EDT must be measurable");
+        assert!(
+            (edt - t60).abs() / t60 < 0.25,
+            "EDT = {edt}, expected {t60} (±25%)"
+        );
+        let t20 = m.t20.expect("T20 must be measurable");
+        assert!((t20 - t60).abs() / t60 < 0.25, "T20 = {t20}");
+        let t30 = m.t30.expect("T30 must be measurable");
+        assert!((t30 - t60).abs() / t60 < 0.25, "T30 = {t30}");
+        // T30 via ir_metrics must agree with estimate_rt60.
+        assert_eq!(m.t30, estimate_rt60(&ir, fs));
+    }
+
+    #[test]
+    fn average_metrics_averages_present_values() {
+        let a = IrMetrics {
+            edt: Some(0.4),
+            t20: None,
+            t30: Some(0.4),
+            c80_db: Some(-2.0),
+            d50_pct: Some(30.0),
+            ts_ms: Some(80.0),
+        };
+        let b = IrMetrics {
+            edt: None,
+            t20: Some(0.6),
+            t30: Some(0.6),
+            c80_db: Some(4.0),
+            d50_pct: Some(50.0),
+            ts_ms: Some(120.0),
+        };
+        let avg = average_metrics(&[a, b]);
+        assert_eq!(avg.t30, Some(0.5));
+        assert_eq!(avg.c80_db, Some(1.0));
+        assert_eq!(avg.d50_pct, Some(40.0));
+        assert_eq!(avg.ts_ms, Some(100.0));
+        // Only one listener measured EDT/T20: average uses that one.
+        assert_eq!(avg.edt, Some(0.4));
+        assert_eq!(avg.t20, Some(0.6));
+        assert_eq!(average_metrics(&[]), IrMetrics::default());
+    }
+
+    #[test]
+    fn material_presets_and_boundary_filter_params() {
+        let presets = material_presets();
+        assert_eq!(presets.len(), 9);
+        let carpet = &presets[4];
+        assert_eq!(carpet.name, "カーペット");
+        assert!((carpet.alpha_low() - 0.04).abs() < 1e-6, "alpha_low = {}", carpet.alpha_low());
+        assert!((carpet.alpha_high() - 0.625).abs() < 1e-6, "alpha_high = {}", carpet.alpha_high());
+        let reflective = &presets[7];
+        assert_eq!(reflective.alpha_low(), 0.0);
+        assert_eq!(reflective.alpha_high(), 0.0);
+        // 5 m room at 512: dt ≈ 18.12 µs -> k = 1-exp(-2*pi*500*dt).
+        let g = acoustic_grid_params(5.0, 512);
+        let k = boundary_filter_k(g.dt_s);
+        let expected = 1.0 - (-std::f32::consts::TAU * 500.0 * g.dt_s).exp();
+        assert!((k - expected).abs() < 1e-7);
+        assert!((k - 0.0553).abs() < 0.001, "k = {k}");
+        // Zero alphas: the filter is an exact no-op on the value.
+        let mut s = 0.0f32;
+        for p in [1.0f32, -0.5, 0.25, 0.0] {
+            assert_eq!(boundary_filter_step(&mut s, p, k, 0.0, 0.0), p);
+        }
+        // High-band absorption bites harder on a fast-alternating
+        // (high-frequency) signal than on a constant (low-frequency) one.
+        let step_loss = |signal: &[f32]| -> f32 {
+            let mut state = 0.0f32;
+            let mut out = 0.0f32;
+            for &p in signal {
+                out = boundary_filter_step(&mut state, p, k, carpet.alpha_low(), carpet.alpha_high());
+            }
+            out.abs()
+        };
+        let dc = vec![1.0f32; 200];
+        let alt: Vec<f32> = (0..200).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        assert!(
+            step_loss(&alt) < step_loss(&dc),
+            "high-frequency content must lose more amplitude than DC"
+        );
+    }
+
+    #[test]
+    fn energy_average_response_matches_single_and_combines() {
+        let fs = 8192.0f32;
+        let n = 8192usize;
+        let sine = |f: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (std::f32::consts::TAU * f * i as f32 / fs).sin())
+                .collect()
+        };
+        let a = sine(440.0);
+        let b = sine(880.0);
+        let single = energy_average_response(&[&a], fs, 20.0, 4000.0, 120);
+        let direct = response_graph_points(&a, fs, 20.0, 4000.0, 120);
+        assert_eq!(single, direct);
+        let both = energy_average_response(&[&a, &b], fs, 20.0, 4000.0, 120);
+        assert_eq!(both.len(), 120);
+        // Both tones must be prominent in the averaged response:
+        // the graph bin whose band [f0, next_f0) contains the tone
+        // is within 10 dB of peak.
+        let containing_bin_db = |f: f32| -> f32 {
+            both.iter()
+                .filter(|p| p.0 <= f)
+                .last()
+                .map(|p| p.1)
+                .unwrap_or(f32::MIN)
+        };
+        assert!(containing_bin_db(440.0) > -10.0, "440 Hz bin = {} dB", containing_bin_db(440.0));
+        assert!(containing_bin_db(880.0) > -10.0, "880 Hz bin = {} dB", containing_bin_db(880.0));
     }
 
     #[test]
