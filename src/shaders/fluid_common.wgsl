@@ -15,7 +15,7 @@ struct Params {
     splat_r: f32,
     splat_g: f32,
     splat_b: f32,
-    _pad0: f32,
+    vorticity_strength: f32,
     _pad1: f32,
 };
 
