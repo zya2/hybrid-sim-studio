@@ -30,6 +30,8 @@ fn all_shaders_validate() {
         ("fluid_curl", include_str!("../src/shaders/fluid_curl.wgsl")),
         ("fluid_vorticity", include_str!("../src/shaders/fluid_vorticity.wgsl")),
         ("fluid_display", include_str!("../src/shaders/fluid_display.wgsl")),
+        ("fluid_particles", include_str!("../src/shaders/fluid_particles.wgsl")),
+        ("fluid_particle_draw", include_str!("../src/shaders/fluid_particle_draw.wgsl")),
     ] {
         validate(name, &format!("{common}\n{body}"));
     }
