@@ -90,6 +90,18 @@ v0.2.0/v0.2.1 は初回フレームで必ずクラッシュしていた: `egui_r
 `render` の順とし、`ScreenDescriptor.pixels_per_point` はテッセレーションに
 使った `full_output.pixels_per_point` と一致させること。
 
+### 日本語フォント（v0.2.3 修正）
+
+egui の標準フォントには日本語グリフが無く、日本語 UI がすべて □（豆腐）に
+なっていた。起動時に `install_japanese_font`（`src/app.rs`）が候補パスを
+順に試し、最初に読めたシステムフォント（Windows: msgothic.ttc →
+meiryo.ttc → meiryob.ttc → YuGothM.ttc → YuGothR.ttc → NotoSansJP-VF.ttf、
+Linux: NotoSansCJK-Regular.ttc の各配置、macOS: ヒラギノ角ゴシック /
+Hiragino Sans GB）を `system_jp` という名前で Proportional / Monospace
+両ファミリの先頭に登録する（.ttc は ab_glyph が先頭フェイスを読む）。
+フォントは同梱せず、読めたパスはログに残す。どれも無ければ標準フォントの
+まま起動する。
+
 ## 起動の防御と診断（v0.2.1〜）
 
 実機（Surface Laptop 5 / Iris Xe 内蔵 GPU のみ）で v0.2.0 が白画面で
