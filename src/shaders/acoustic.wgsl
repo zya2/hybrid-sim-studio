@@ -1,25 +1,30 @@
 // Acoustic FDTD wave shader (v0.3; rectangular rooms v0.4;
 // material-based frequency-dependent absorption + multiple
-// listeners v0.5).
+// listeners v0.5; tiled stencil + precomputed boundary data v0.7).
 // Same leapfrog wave update as wave.wgsl, but driven by physical
 // parameters: `coef_x` / `coef_y` are the per-axis coefficients
 // (c*dt/dx)^2 and (c*dt/dy)^2 for the rectangular room's
 // anisotropic grid.
 //
-// Absorption (v0.5): every wall (obstacle) cell carries a material
-// id (`material_map`); `materials` holds each material's
-// (alpha_low, alpha_high) pair — the 2-band reduction of its
-// 6-band octave table (alpha_low = mean of 125/250 Hz,
-// alpha_high = mean of 2k/4k Hz). A free cell next to a wall (or
-// on the outer boundary, which uses `outer_material`) runs its
-// new pressure through a one-pole low/high split with per-cell
-// state (`filter_state`):
+// Performance (v0.7): the workgroup (16x16 = 256 threads)
+// cooperatively loads its 18x18 tile of `curr` (tile + 1-cell
+// halo, 324 f32 = 1296 bytes of workgroup memory) and computes
+// the stencil from shared memory. Halo loads clamp to the grid
+// edge, matching the previous clamped indexing.
+//
+// Boundary data (v0.7): `boundary` holds one precomputed byte
+// per cell, packed 4-per-u32 (see boundary_bytes_2d in
+// acoustic.rs): 0 = interior (no loss), 1 = wall, v >= 2 =
+// boundary-adjacent free cell whose 2-band filter uses material
+// id v - 2 from `materials`. The classification (neighbour wall
+// search + outer-boundary material) is done once on the CPU when
+// the geometry changes, not per step. The filter itself is the
+// same one-pole low/high split as before:
 //   s += k * (p - s);  p_low = s;  p_high = p - s;
 //   p -= 0.5 * (alpha_low * p_low + alpha_high * p_high)
-// with k = 1 - exp(-2*pi*500*dt). If a cell touches several
-// walls, the first one found (left, right, down, up order) wins.
-// This is a 2-band approximation of frequency-dependent
-// absorption, NOT a full impedance model (see DESIGN.md).
+// with k = 1 - exp(-2*pi*500*dt). This is a 2-band approximation
+// of frequency-dependent absorption, NOT a full impedance model
+// (see DESIGN.md).
 //
 // Up to 4 listener cells are recorded every step into
 // `history[listener * history_cap + step_index % history_cap]`,
@@ -40,7 +45,7 @@ struct Params {
     osc_y: f32,
     osc_radius: f32,
     listener_count: u32,
-    outer_material: u32,
+    _pad_outer: u32,
     step_index: u32,
     history_cap: u32,
     _pad0: u32,
@@ -55,56 +60,56 @@ struct Params {
 @group(0) @binding(0) var<storage, read> curr: array<f32>;
 @group(0) @binding(1) var<storage, read> prev: array<f32>;
 @group(0) @binding(2) var<storage, read_write> next: array<f32>;
-@group(0) @binding(3) var<storage, read> obstacle: array<f32>;
+@group(0) @binding(3) var<storage, read> boundary: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var display: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var<storage, read_write> history: array<f32>;
-@group(0) @binding(7) var<storage, read> material_map: array<u32>;
-@group(0) @binding(8) var<storage, read> materials: array<vec2<f32>>;
-@group(0) @binding(9) var<storage, read_write> filter_state: array<f32>;
+@group(0) @binding(7) var<storage, read> materials: array<vec2<f32>>;
+@group(0) @binding(8) var<storage, read_write> filter_state: array<f32>;
 
-fn idx(x: i32, y: i32) -> u32 {
-    let cx = clamp(x, 0, i32(params.width) - 1);
-    let cy = clamp(y, 0, i32(params.height) - 1);
-    return u32(cy) * params.width + u32(cx);
+// Tile: workgroup 16x16 plus a 1-cell halo on every side.
+var<workgroup> tile: array<f32, 324>; // 18 * 18
+
+fn boundary_byte(i: u32) -> u32 {
+    return (boundary[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
-// (alpha_low, alpha_high) for a boundary-adjacent free cell, or
-// (-1, -1) when the cell touches no wall and is not on the outer
-// boundary. Neighbour order: left, right, down, up.
-fn boundary_alpha(x: i32, y: i32) -> vec2<f32> {
-    if (obstacle[idx(x - 1, y)] > 0.5) {
-        return materials[material_map[idx(x - 1, y)]];
+@compute @workgroup_size(16, 16, 1)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let w = i32(params.width);
+    let h = i32(params.height);
+    // Cooperative tile load (clamped halo = edge replication).
+    let base = vec2<i32>(wg.xy) * vec2<i32>(16, 16) - vec2<i32>(1, 1);
+    let local = lid.x + lid.y * 16u;
+    for (var t = local; t < 324u; t += 256u) {
+        let ty = i32(t / 18u);
+        let tx = i32(t % 18u);
+        let gx = clamp(base.x + tx, 0, w - 1);
+        let gy = clamp(base.y + ty, 0, h - 1);
+        tile[t] = curr[u32(gy) * params.width + u32(gx)];
     }
-    if (obstacle[idx(x + 1, y)] > 0.5) {
-        return materials[material_map[idx(x + 1, y)]];
-    }
-    if (obstacle[idx(x, y - 1)] > 0.5) {
-        return materials[material_map[idx(x, y - 1)]];
-    }
-    if (obstacle[idx(x, y + 1)] > 0.5) {
-        return materials[material_map[idx(x, y + 1)]];
-    }
-    if (x == 0 || y == 0 || x == i32(params.width) - 1 || y == i32(params.height) - 1) {
-        return materials[params.outer_material];
-    }
-    return vec2<f32>(-1.0, -1.0);
-}
+    workgroupBarrier();
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
     let x = i32(gid.x);
     let y = i32(gid.y);
-    let i = idx(x, y);
+    let i = gid.y * params.width + gid.x;
+    let bbyte = boundary_byte(i);
+    let wall = bbyte == 1u;
 
     var v: f32;
-    if (obstacle[i] > 0.5) {
+    if (wall) {
         v = 0.0;
     } else {
-        let c = curr[i];
-        let lap_x = curr[idx(x - 1, y)] + curr[idx(x + 1, y)] - 2.0 * c;
-        let lap_y = curr[idx(x, y - 1)] + curr[idx(x, y + 1)] - 2.0 * c;
+        // Stencil from the shared tile (local coords + 1 halo).
+        let tc = (lid.y + 1u) * 18u + (lid.x + 1u);
+        let c = tile[tc];
+        let lap_x = tile[tc - 1u] + tile[tc + 1u] - 2.0 * c;
+        let lap_y = tile[tc - 18u] + tile[tc + 18u] - 2.0 * c;
         v = 2.0 * c - prev[i] + params.coef_x * lap_x + params.coef_y * lap_y;
 
         if (params.inject_strength != 0.0) {
@@ -119,10 +124,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let r2 = max(params.osc_radius * params.osc_radius, 1.0);
             v += params.osc_value * exp(-(dx * dx + dy * dy) / r2);
         }
-        // 2-band boundary loss (v0.5): one-pole low/high split of
-        // the new pressure, per-cell filter state.
-        let alpha = boundary_alpha(x, y);
-        if (alpha.x >= 0.0) {
+        // 2-band boundary loss (precomputed classification):
+        // interior cells (bbyte == 0) skip the filter entirely.
+        if (bbyte >= 2u) {
+            let alpha = materials[bbyte - 2u];
             var s = filter_state[i];
             s += params.filter_k * (v - s);
             let p_low = s;
@@ -146,6 +151,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var col = vec3<f32>(v * 1.6, abs(v) * 0.35, -v * 1.6);
-    if (obstacle[i] > 0.5) { col = vec3<f32>(0.35, 0.35, 0.38); }
+    if (wall) { col = vec3<f32>(0.35, 0.35, 0.38); }
     textureStore(display, vec2<i32>(x, y), vec4<f32>(col, 1.0));
 }

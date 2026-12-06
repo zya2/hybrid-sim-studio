@@ -1,5 +1,15 @@
 // Shared params layout for all fluid shaders (each shader file includes
 // this text by concatenation in fluid.rs, followed by its own bindings/main).
+// One emitter (v0.7): pos_dir = (x, y, dir_x, dir_y),
+// color = (r, g, b, dye_amount), misc = (radius, speed, period, duty),
+// flags = (enabled 0/1, pulse mode 0/1, pad, pad).
+struct Emitter {
+    pos_dir: vec4<f32>,
+    color: vec4<f32>,
+    misc: vec4<f32>,
+    flags: vec4<f32>,
+};
+
 struct Params {
     width: u32,
     height: u32,
@@ -21,6 +31,11 @@ struct Params {
     particle_frame: u32,
     particle_color_mode: u32,
     _pad2: f32,
+    emitter_sim_time: f32,
+    _pad3: f32,
+    _pad4: f32,
+    _pad5: f32,
+    emitters: array<Emitter, 4>,
 };
 
 fn cell_index(x: i32, y: i32, w: u32, h: u32) -> u32 {

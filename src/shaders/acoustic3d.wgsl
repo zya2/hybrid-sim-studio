@@ -1,24 +1,27 @@
-// Acoustic 3D FDTD wave shader (v0.6).
+// Acoustic 3D FDTD wave shader (v0.6; tiled + precomputed
+// boundary data in v0.7).
 // 7-point leapfrog stencil on an n x n x n voxel grid:
 //   v = 2*c - prev + coef_x*lap_x + coef_y*lap_y + coef_z*lap_z
 // with per-axis coefficients (c*dt/d_axis)^2 from the 3D CFL
 // condition (see acoustic_grid_params_3d in acoustic.rs).
 //
-// Voxels: one byte per voxel, packed 4-per-u32 (little-endian).
-// 0 = air, v > 0 = wall with material id (v - 1). `materials`
-// holds each material's (alpha_low, alpha_high) pair — the same
-// 2-band reduction of the 6-band octave table as the 2D shader.
+// Performance (v0.7): the workgroup (8x8x4 = 256 threads)
+// cooperatively loads its 10x10x6 tile of `curr` (tile + 1-cell
+// halo, 600 f32 = 2400 bytes of workgroup memory) and computes
+// the stencil from shared memory, so each global `curr` value is
+// read from DRAM about once instead of 7 times. Halo loads clamp
+// to the volume edge, exactly matching the previous clamped
+// indexing. `prev`/`next` are single reads/writes and stay global.
 //
-// Absorption: a free voxel next to a wall, or on an outer room
-// face, runs its new pressure through the one-pole low/high
-// split with per-voxel state (`filter_state`):
+// Boundary data (v0.7): `boundary` holds one precomputed byte
+// per voxel, packed 4-per-u32 (see boundary_bytes_3d in
+// acoustic.rs): 0 = interior (no loss), 1 = wall, v >= 2 =
+// boundary-adjacent free voxel whose 2-band filter uses material
+// id v - 2 from `materials`. The classification (neighbour wall
+// search + room-face materials) is done once on the CPU when the
+// geometry changes, not per step. The filter itself is unchanged:
 //   s += k * (p - s);  p_low = s;  p_high = p - s;
 //   p -= 0.5 * (alpha_low * p_low + alpha_high * p_high)
-// Neighbour search order: -x, +x, -y, +y, -z, +z (first wall
-// found wins). Outer faces are checked afterwards in the order
-// x-, x+, y-, y+, z- (floor), z+ (ceiling), using
-// `face_materials`. This is the same 2-band approximation as 2D,
-// NOT a full impedance model (see DESIGN.md).
 //
 // Display: only voxels on the selected slice plane are written
 // to the 2D display texture (slice_plane: 0 = XY at z =
@@ -48,8 +51,9 @@ struct Params {
     history_cap: u32,
     slice_plane: u32,
     slice_index: u32,
-    // Face material ids [x-, x+, y-, y+, z-, z+, pad, pad].
-    face_materials: array<vec4<u32>, 2>,
+    // Unused since v0.7 (face materials are baked into the
+    // boundary bytes); kept for uniform layout stability.
+    _pad_faces: array<vec4<u32>, 2>,
     // Listener (x, y, z, pad) vec4s.
     listeners: array<vec4<u32>, 4>,
 };
@@ -57,76 +61,65 @@ struct Params {
 @group(0) @binding(0) var<storage, read> curr: array<f32>;
 @group(0) @binding(1) var<storage, read> prev: array<f32>;
 @group(0) @binding(2) var<storage, read_write> next: array<f32>;
-@group(0) @binding(3) var<storage, read> voxels: array<u32>;
+@group(0) @binding(3) var<storage, read> boundary: array<u32>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var display: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var<storage, read_write> history: array<f32>;
 @group(0) @binding(7) var<storage, read> materials: array<vec2<f32>>;
 @group(0) @binding(8) var<storage, read_write> filter_state: array<f32>;
 
-fn idx(x: i32, y: i32, z: i32) -> u32 {
-    let m = i32(params.n) - 1;
-    let cx = clamp(x, 0, m);
-    let cy = clamp(y, 0, m);
-    let cz = clamp(z, 0, m);
-    return (u32(cz) * params.n + u32(cy)) * params.n + u32(cx);
+// Tile: workgroup 8x8x4 plus a 1-cell halo on every side.
+var<workgroup> tile: array<f32, 600>; // 10 * 10 * 6
+
+fn boundary_byte(i: u32) -> u32 {
+    return (boundary[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
-// Voxel byte at (x, y, z): 0 = air, v > 0 = wall, material v - 1.
-fn voxel_at(x: i32, y: i32, z: i32) -> u32 {
-    let i = idx(x, y, z);
-    return (voxels[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
-}
+@compute @workgroup_size(8, 8, 4)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg: vec3<u32>,
+) {
+    let n = i32(params.n);
+    let m = n - 1;
+    // Cooperative tile load: halo origin is one cell before the
+    // workgroup's first voxel. Loads clamp to the volume edge
+    // (edge replication, as the previous clamped indexing did).
+    let base = vec3<i32>(wg) * vec3<i32>(8, 8, 4) - vec3<i32>(1, 1, 1);
+    let local = lid.x + lid.y * 8u + lid.z * 64u;
+    for (var t = local; t < 600u; t += 256u) {
+        let tz = i32(t / 100u);
+        let ty = i32((t % 100u) / 10u);
+        let tx = i32(t % 10u);
+        let gx = clamp(base.x + tx, 0, m);
+        let gy = clamp(base.y + ty, 0, m);
+        let gz = clamp(base.z + tz, 0, m);
+        tile[t] = curr[(u32(gz) * params.n + u32(gy)) * params.n + u32(gx)];
+    }
+    workgroupBarrier();
 
-fn face_material(face: u32) -> vec2<f32> {
-    let fv = params.face_materials[face >> 2u];
-    return materials[fv[face & 3u]];
-}
-
-// (alpha_low, alpha_high) for a boundary-adjacent free voxel, or
-// (-1, -1) when it touches no wall and is not on an outer face.
-// Neighbour order: -x, +x, -y, +y, -z, +z; faces x-, x+, y-, y+,
-// z-, z+.
-fn boundary_alpha(x: i32, y: i32, z: i32) -> vec2<f32> {
-    var v = voxel_at(x - 1, y, z);
-    if (v > 0u) { return materials[v - 1u]; }
-    v = voxel_at(x + 1, y, z);
-    if (v > 0u) { return materials[v - 1u]; }
-    v = voxel_at(x, y - 1, z);
-    if (v > 0u) { return materials[v - 1u]; }
-    v = voxel_at(x, y + 1, z);
-    if (v > 0u) { return materials[v - 1u]; }
-    v = voxel_at(x, y, z - 1);
-    if (v > 0u) { return materials[v - 1u]; }
-    v = voxel_at(x, y, z + 1);
-    if (v > 0u) { return materials[v - 1u]; }
-    let m = i32(params.n) - 1;
-    if (x == 0) { return face_material(0u); }
-    if (x == m) { return face_material(1u); }
-    if (y == 0) { return face_material(2u); }
-    if (y == m) { return face_material(3u); }
-    if (z == 0) { return face_material(4u); }
-    if (z == m) { return face_material(5u); }
-    return vec2<f32>(-1.0, -1.0);
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.n || gid.y >= params.n || gid.z >= params.n) { return; }
     let x = i32(gid.x);
     let y = i32(gid.y);
     let z = i32(gid.z);
-    let i = idx(x, y, z);
-    let wall = voxel_at(x, y, z) > 0u;
+    let i = (gid.z * params.n + gid.y) * params.n + gid.x;
+    let bbyte = boundary_byte(i);
+    let wall = bbyte == 1u;
 
     var v: f32;
     if (wall) {
         v = 0.0;
     } else {
-        let c = curr[i];
-        let lap_x = curr[idx(x - 1, y, z)] + curr[idx(x + 1, y, z)] - 2.0 * c;
-        let lap_y = curr[idx(x, y - 1, z)] + curr[idx(x, y + 1, z)] - 2.0 * c;
-        let lap_z = curr[idx(x, y, z - 1)] + curr[idx(x, y, z + 1)] - 2.0 * c;
+        // Stencil from the shared tile (local coords + 1 halo).
+        let lx = lid.x + 1u;
+        let ly = lid.y + 1u;
+        let lz = lid.z + 1u;
+        let tc = lz * 100u + ly * 10u + lx;
+        let c = tile[tc];
+        let lap_x = tile[tc - 1u] + tile[tc + 1u] - 2.0 * c;
+        let lap_y = tile[tc - 10u] + tile[tc + 10u] - 2.0 * c;
+        let lap_z = tile[tc - 100u] + tile[tc + 100u] - 2.0 * c;
         v = 2.0 * c - prev[i]
             + params.coef_x * lap_x
             + params.coef_y * lap_y
@@ -146,10 +139,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let r2 = max(params.osc_radius * params.osc_radius, 1.0);
             v += params.osc_value * exp(-(dx * dx + dy * dy + dz * dz) / r2);
         }
-        // 2-band boundary loss: one-pole low/high split of the new
-        // pressure, per-voxel filter state (same as 2D).
-        let alpha = boundary_alpha(x, y, z);
-        if (alpha.x >= 0.0) {
+        // 2-band boundary loss (precomputed classification):
+        // interior voxels (bbyte == 0) skip the filter entirely.
+        if (bbyte >= 2u) {
+            let alpha = materials[bbyte - 2u];
             var s = filter_state[i];
             s += params.filter_k * (v - s);
             let p_low = s;
