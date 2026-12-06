@@ -1,15 +1,18 @@
-//! Project save / load (v0.4, format v2 in v0.5, v3 in v0.6):
-//! the whole GUI state persisted as one JSON document (see
-//! DESIGN.md "プロジェクトファイル形式").
+//! Project save / load (v0.4, format v2 in v0.5, v3 in v0.6,
+//! v4 in v0.7): the whole GUI state persisted as one JSON
+//! document (see DESIGN.md "プロジェクトファイル形式").
 //!
 //! Format:
-//! - `version` field (currently 3). Version 1 files (v0.4) are
+//! - `version` field (currently 4). Version 1 files (v0.4) are
 //!   accepted and migrated: the single absorption slider becomes
 //!   the custom material (all bands = old value), painted walls
 //!   get that material, and the single listener becomes the
 //!   listener list. Version 2 files (v0.5) load as 2D projects.
-//!   Unknown versions return an error; the app shows it in the
-//!   status line instead of panicking.
+//!   Versions 1-3 have no emitters: they load with an empty
+//!   emitter list (the app substitutes one disabled default
+//!   emitter so the UI always has a slot to edit). Unknown
+//!   versions return an error; the app shows it in the status
+//!   line instead of panicking.
 //! - The obstacle bitmap is shared by all modules in the app (one
 //!   `obstacles` array), so it is stored once: grid*grid bytes, one per
 //!   cell (0 = free, 1 = wall), base64-encoded (standard alphabet,
@@ -28,7 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROJECT_VERSION: u32 = 3;
+pub const PROJECT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QualityState {
@@ -75,6 +78,10 @@ pub struct FluidState {
     pub particle_lifetime: f32,
     #[serde(default = "default_true")]
     pub particle_color_speed: bool,
+    /// Fluid emitters (v4; v1-v3 files default to an empty list,
+    /// which the app turns into one disabled default emitter).
+    #[serde(default)]
+    pub emitters: Vec<crate::fluid::Emitter>,
 }
 
 /// One wall material in the project file (v2): name + octave-band
@@ -230,6 +237,8 @@ impl ProjectFile {
             p.acoustic.listeners = vec![p.acoustic.listener_pos];
         }
         p.acoustic.listeners.truncate(crate::acoustic::MAX_LISTENERS);
+        // v4: at most MAX_EMITTERS emitters.
+        p.fluid.emitters.truncate(crate::fluid::MAX_EMITTERS);
         // v3 (3D) validation. v1/v2 files have dimension "2d" by
         // default and skip this entirely.
         if p.acoustic.dimension == "3d" {
@@ -520,6 +529,27 @@ mod tests {
                 particle_count: 50_000,
                 particle_lifetime: 6.5,
                 particle_color_speed: false,
+                emitters: vec![
+                    {
+                        let mut e =
+                            crate::fluid::Emitter::new(10.0, 32.0, [1.0, 0.45, 0.15]);
+                        e.angle_deg = 30.0;
+                        e.speed = 120.0;
+                        e.radius = 5.0;
+                        e.dye_amount = 1.5;
+                        e
+                    },
+                    {
+                        let mut e =
+                            crate::fluid::Emitter::new(50.0, 20.0, [0.2, 0.6, 1.0]);
+                        e.enabled = false;
+                        e.angle_deg = 180.0;
+                        e.pulse = true;
+                        e.period_s = 2.5;
+                        e.duty = 0.25;
+                        e
+                    },
+                ],
             },
             acoustic: AcousticState {
                 room_width_m: 6.0,
@@ -569,6 +599,13 @@ mod tests {
         assert_eq!(map[64 * 64 - 1], 1);
         assert_eq!(q.acoustic.listeners, vec![[48, 32], [20, 10], [60, 60]]);
         assert_eq!(q.acoustic.outer_material, 3);
+        // Emitters (v4) survive the round trip.
+        assert_eq!(q.fluid.emitters.len(), 2);
+        assert_eq!(q.fluid.emitters[0].angle_deg, 30.0);
+        assert_eq!(q.fluid.emitters[0].speed, 120.0);
+        assert!(!q.fluid.emitters[1].enabled);
+        assert!(q.fluid.emitters[1].pulse);
+        assert_eq!(q.fluid.emitters[1].duty, 0.25);
         // 3D state (v3) survives the round trip too.
         assert_eq!(q.acoustic.dimension, "3d");
         assert_eq!(q.acoustic.grid3d, 64);
@@ -685,6 +722,19 @@ mod tests {
         // Particle fields fall back to defaults.
         assert!(p.fluid.particles_on);
         assert_eq!(p.fluid.particle_count, 10_000);
+    }
+
+    #[test]
+    fn project_v3_loads_with_no_emitters() {
+        // A v3 file (v0.6): no emitters key in the fluid state.
+        let p = sample_project();
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["version"] = serde_json::json!(3);
+        v["fluid"].as_object_mut().unwrap().remove("emitters");
+        let q = ProjectFile::from_json(&v.to_string()).expect("v3 must load");
+        assert_eq!(q.version, PROJECT_VERSION);
+        assert!(q.fluid.emitters.is_empty(), "v3 files load with an empty emitter list");
+        assert_eq!(q.acoustic.dimension, "3d");
     }
 
     #[test]

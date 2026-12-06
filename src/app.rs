@@ -9,17 +9,17 @@ use std::time::Instant;
 
 use crate::acoustic::{
     acoustic3d_memory_mb, acoustic_grid_params_3d, acoustic_grid_params_rect,
-    average_band_metrics, average_metrics, boundary_filter_k, energy_average_response, ir_metrics,
-    material_presets, octave_metrics, smooth_third_octave, voxel_index, Acoustic3dParams,
-    Acoustic3dSim, AcousticGrid3d, AcousticParams, AcousticSim, BandMetrics, HistoryBuffer,
-    IrMetrics, Material, SlicePlane, CUSTOM_MATERIAL_INDEX, FACE_NAMES, GRID3D_SIZES,
-    HISTORY_CAP, MAX_LISTENERS,
+    average_band_metrics, average_metrics, boundary_bytes_2d, boundary_bytes_3d,
+    boundary_filter_k, energy_average_response, ir_metrics, material_presets, octave_metrics,
+    smooth_third_octave, voxel_index, Acoustic3dParams, Acoustic3dSim, AcousticGrid3d,
+    AcousticParams, AcousticSim, BandMetrics, HistoryBuffer, IrMetrics, Material, SlicePlane,
+    CUSTOM_MATERIAL_INDEX, FACE_NAMES, GRID3D_SIZES, HISTORY_CAP, MAX_LISTENERS,
 };
 use crate::cpu::{CpuAcoustic3dSim, CpuAcousticSim, CpuFluidSim, CpuWaveSim};
 use crate::export::{
     response_csv, waveform_csv_multi, write_png, write_wav_multi, AnalysisMeta, ListenerExport,
 };
-use crate::fluid::{FluidParams, FluidSim};
+use crate::fluid::{Emitter, FluidParams, FluidSim, MAX_EMITTERS};
 use crate::project::{
     encode_material_map, encode_obstacles, encode_voxels, MaterialState, ProjectFile,
 };
@@ -62,6 +62,8 @@ enum Brush {
     Obstacle,
     Erase,
     Probe,
+    /// Place/move the selected fluid emitter (v0.7, Fluid only).
+    Emitter,
 }
 
 /// Shape used by the wall (Obstacle / Erase) brushes (v0.4).
@@ -183,6 +185,14 @@ struct App {
     splat_radius: f32,
     brush_radius: f32,
     splat_hue: f32,
+    /// Continuous fluid emitters (v0.7, 1..=MAX_EMITTERS).
+    emitters: Vec<Emitter>,
+    /// Emitter selected in the UI / moved by the emitter brush.
+    selected_emitter: usize,
+    /// Fluid sim clock in seconds (emitter pulse phases).
+    fluid_sim_time: f32,
+    /// Acoustic steps executed in the last frame (MCUPS display).
+    acoustic_steps_last_frame: u32,
 
     // Quality controls (v0.3 Part A)
     wave_substeps: u32,
@@ -284,7 +294,10 @@ struct App {
 }
 
 impl App {
-    async fn new(window: Arc<winit::window::Window>) -> Self {
+    async fn new(window: Arc<winit::window::Window>, initial_mode: ComputeMode) -> Self {
+        crate::log::log(&format!(
+            "initial compute mode (CLI): {initial_mode:?} (--cpu forces CPU sims, --gpu prefers GPU, default Auto)"
+        ));
         crate::log::log("App::new: start");
         let size = window.inner_size();
         crate::log::log(&format!(
@@ -498,14 +511,36 @@ impl App {
         crate::log::log("CPU sims created");
 
         // GPU sims are fault-isolated: if the initial backend is CPU
-        // (software adapter), skip GPU sim creation entirely — it is done
-        // lazily on the first switch to GPU/Auto. If GPU sim creation
-        // fails validation, log it, remember the error for the panel, and
-        // continue with the CPU solvers instead of crashing.
-        let mut backend = if software_adapter {
-            Backend::Cpu
-        } else {
-            Backend::Gpu
+        // (software adapter, or --cpu on the command line), skip GPU
+        // sim creation entirely — it is done lazily on the first
+        // switch to GPU/Auto. If GPU sim creation fails validation,
+        // log it, remember the error for the panel, and continue
+        // with the CPU solvers instead of crashing. This is also
+        // the legacy-GPU path (e.g. Radeon HD 4850, which has no
+        // Vulkan/DX12/GL4.3 compute): the window renders through
+        // whatever adapter answered (GL or a software adapter)
+        // while the simulations run on the CPU.
+        if software_adapter {
+            crate::log::log(
+                "software rendering adapter chosen: GPU compute is unavailable on this adapter; \
+                 simulations will run on the CPU solvers",
+            );
+        }
+        let mut backend = match initial_mode {
+            ComputeMode::Cpu => {
+                crate::log::log(
+                    "--cpu: GPU sim creation skipped; CPU sims with rendering via the chosen adapter",
+                );
+                Backend::Cpu
+            }
+            ComputeMode::Gpu => Backend::Gpu,
+            ComputeMode::Auto => {
+                if software_adapter {
+                    Backend::Cpu
+                } else {
+                    Backend::Gpu
+                }
+            }
         };
         let mut wave: Option<WaveSim> = None;
         let mut fluid: Option<FluidSim> = None;
@@ -535,7 +570,8 @@ impl App {
             crate::log::log("GPU sim creation skipped (initial backend is CPU)");
         }
         crate::log::log(&format!(
-            "backend mode decided: mode=Auto backend={backend:?}"
+            "backend mode decided: mode={initial_mode:?} backend={backend:?} gpu_sims_active={}",
+            backend == Backend::Gpu
         ));
 
         // Fullscreen render pipeline sampling the display texture
@@ -652,7 +688,7 @@ impl App {
             config,
             adapter_name,
             software_adapter,
-            mode: ComputeMode::Auto,
+            mode: initial_mode,
             backend,
             cpu_wave,
             cpu_fluid,
@@ -697,6 +733,14 @@ impl App {
             splat_radius: 10.0,
             brush_radius: 6.0,
             splat_hue: 0.55,
+            emitters: vec![Emitter::new(
+                grid as f32 * 0.25,
+                grid as f32 * 0.5,
+                [1.0, 0.45, 0.15],
+            )],
+            selected_emitter: 0,
+            fluid_sim_time: 0.0,
+            acoustic_steps_last_frame: 0,
             wave_substeps: 1,
             fluid_substeps: 1,
             fluid_jacobi: crate::fluid::PRESSURE_ITERATIONS,
@@ -858,6 +902,13 @@ impl App {
         self.cpu_wave = CpuWaveSim::new(grid, grid);
         self.cpu_fluid = CpuFluidSim::new(grid, grid);
         self.cpu_acoustic = CpuAcousticSim::new(grid, grid);
+        // Keep emitters inside the new grid (positions clamp;
+        // settings are preserved across grid changes).
+        for e in &mut self.emitters {
+            e.x = e.x.clamp(0.0, grid as f32 - 1.0);
+            e.y = e.y.clamp(0.0, grid as f32 - 1.0);
+        }
+        self.fluid_sim_time = 0.0;
         self.listeners = vec![(grid / 2, grid / 2)];
         self.acoustic_histories = vec![HistoryBuffer::new(HISTORY_CAP)];
         self.reset_acoustic_state();
@@ -1226,6 +1277,7 @@ impl App {
                 particle_count: self.particle_count,
                 particle_lifetime: self.particle_lifetime,
                 particle_color_speed: self.particle_color_speed,
+                emitters: self.emitters.clone(),
             },
             acoustic: crate::project::AcousticState {
                 room_width_m: self.room_width_m,
@@ -1299,6 +1351,26 @@ impl App {
         self.particle_lifetime = p.fluid.particle_lifetime;
         self.particle_color_speed = p.fluid.particle_color_speed;
         self.particles_reset = true;
+        // Emitters (v4; older files load with an empty list, which
+        // becomes one disabled default emitter so the UI always
+        // has a slot to edit).
+        self.emitters = p.fluid.emitters.clone();
+        self.emitters.truncate(MAX_EMITTERS);
+        if self.emitters.is_empty() {
+            let mut e = Emitter::new(
+                self.grid as f32 * 0.25,
+                self.grid as f32 * 0.5,
+                [1.0, 0.45, 0.15],
+            );
+            e.enabled = false;
+            self.emitters = vec![e];
+        }
+        for e in &mut self.emitters {
+            e.x = e.x.clamp(0.0, self.grid as f32 - 1.0);
+            e.y = e.y.clamp(0.0, self.grid as f32 - 1.0);
+        }
+        self.selected_emitter = 0;
+        self.fluid_sim_time = 0.0;
         self.room_width_m = p.acoustic.room_width_m;
         self.room_height_m = p.acoustic.room_height_m;
         self.acoustic_source = if p.acoustic.source_mode == "sine" {
@@ -2074,6 +2146,15 @@ impl App {
                             self.source_pos = (gx, gy);
                         }
                     }
+                    Brush::Emitter => {
+                        // Place/move the selected fluid emitter.
+                        if self.module == Module::Fluid {
+                            if let Some(e) = self.emitters.get_mut(self.selected_emitter) {
+                                e.x = gx;
+                                e.y = gy;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2332,6 +2413,73 @@ impl App {
                                             });
                                         }
                                         ui.label("ドラッグで煙と力を注入します（注入ブラシ）");
+                                        ui.separator();
+                                        ui.label("エミッター（連続注入）");
+                                        ui.label("配置: 編集タブの「エミッター配置」ブラシでクリック/ドラッグ");
+                                        let mut remove_emitter_req: Option<usize> = None;
+                                        for i in 0..self.emitters.len() {
+                                            ui.horizontal(|ui| {
+                                                ui.selectable_value(
+                                                    &mut self.selected_emitter,
+                                                    i,
+                                                    format!("E{}", i + 1),
+                                                );
+                                                ui.checkbox(&mut self.emitters[i].enabled, "有効");
+                                                if self.emitters.len() > 1
+                                                    && ui.button("削除").clicked()
+                                                {
+                                                    remove_emitter_req = Some(i);
+                                                }
+                                            });
+                                        }
+                                        if let Some(i) = remove_emitter_req {
+                                            self.emitters.remove(i);
+                                            if self.selected_emitter >= self.emitters.len() {
+                                                self.selected_emitter =
+                                                    self.emitters.len().saturating_sub(1);
+                                            }
+                                        }
+                                        if self.emitters.len() < MAX_EMITTERS
+                                            && ui.button("エミッター追加").clicked()
+                                        {
+                                            const EMITTER_COLORS: [[f32; 3]; MAX_EMITTERS] = [
+                                                [1.0, 0.45, 0.15],
+                                                [0.2, 0.6, 1.0],
+                                                [0.3, 1.0, 0.4],
+                                                [1.0, 0.8, 0.2],
+                                            ];
+                                            let idx = self.emitters.len();
+                                            self.emitters.push(Emitter::new(
+                                                self.grid as f32 * 0.25,
+                                                self.grid as f32 * 0.5,
+                                                EMITTER_COLORS[idx % MAX_EMITTERS],
+                                            ));
+                                            self.selected_emitter = idx;
+                                        }
+                                        if let Some(e) =
+                                            self.emitters.get_mut(self.selected_emitter)
+                                        {
+                                            let gmax = self.grid as f32 - 1.0;
+                                            ui.add(egui::Slider::new(&mut e.x, 0.0..=gmax).text("位置 x"));
+                                            ui.add(egui::Slider::new(&mut e.y, 0.0..=gmax).text("位置 y"));
+                                            ui.add(egui::Slider::new(&mut e.angle_deg, 0.0..=360.0).text("方向 °（0=右、90=下）"));
+                                            ui.add(egui::Slider::new(&mut e.speed, 0.0..=300.0).text("速度 cells/s"));
+                                            ui.add(egui::Slider::new(&mut e.radius, 1.0..=32.0).text("半径"));
+                                            ui.add(egui::Slider::new(&mut e.dye_amount, 0.0..=2.0).text("染料量"));
+                                            ui.horizontal(|ui| {
+                                                ui.label("染料色");
+                                                ui.color_edit_button_rgb(&mut e.color);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("モード");
+                                                ui.selectable_value(&mut e.pulse, false, "連続");
+                                                ui.selectable_value(&mut e.pulse, true, "パルス");
+                                            });
+                                            if e.pulse {
+                                                ui.add(egui::Slider::new(&mut e.period_s, 0.1..=10.0).text("周期 s"));
+                                                ui.add(egui::Slider::new(&mut e.duty, 0.0..=1.0).text("デューティ比"));
+                                            }
+                                        }
                                     }
                                     Module::Acoustic => {
                                         ui.label("次元");
@@ -2378,6 +2526,10 @@ impl App {
                                         } else {
                                             "クリックでプローブ位置を置く"
                                         });
+                                    if self.module == Module::Fluid {
+                                        ui.selectable_value(&mut self.brush, Brush::Emitter, "エミッター配置")
+                                            .on_hover_text("クリック/ドラッグで選択中のエミッターを置く");
+                                    }
                                 });
                                 if matches!(self.brush, Brush::Obstacle | Brush::Erase) {
                                     ui.horizontal(|ui| {
@@ -2596,6 +2748,14 @@ impl App {
                                     let recorded_s = (self.acoustic_steps.min(HISTORY_CAP as u64) as f32) * g.dt_s;
                                     let cap_s = HISTORY_CAP as f32 * g.dt_s;
                                     ui.label(format!("記録: {recorded_s:.2} s / 最大 {cap_s:.2} s"));
+                                    if self.step_ms_ema > 0.0 && self.acoustic_steps_last_frame > 0 {
+                                        let sps = self.acoustic_steps_last_frame as f32
+                                            / (self.step_ms_ema / 1000.0);
+                                        let mcups = g.cells as f32 * sps / 1e6;
+                                        ui.label(format!(
+                                            "スループット: {mcups:.0} MCUPS ({sps:.0} steps/s、ステップ時間からの概算)"
+                                        ));
+                                    }
                                 } else {
                                     let ag = acoustic_grid_params_rect(self.room_width_m, self.room_height_m, self.grid);
                                     ui.label("部屋と物理量 (FDTD)");
@@ -2663,6 +2823,15 @@ impl App {
                                     let recorded_s = (self.acoustic_steps.min(HISTORY_CAP as u64) as f32) * ag.dt_s;
                                     let cap_s = HISTORY_CAP as f32 * ag.dt_s;
                                     ui.label(format!("記録: {recorded_s:.2} s / 最大 {cap_s:.2} s"));
+                                    if self.step_ms_ema > 0.0 && self.acoustic_steps_last_frame > 0 {
+                                        let sps = self.acoustic_steps_last_frame as f32
+                                            / (self.step_ms_ema / 1000.0);
+                                        let mcups =
+                                            (self.grid as f32 * self.grid as f32) * sps / 1e6;
+                                        ui.label(format!(
+                                            "スループット: {mcups:.0} MCUPS ({sps:.0} steps/s、ステップ時間からの概算)"
+                                        ));
+                                    }
                                 }
                                 }
                                 Module::Wave => {
@@ -2993,7 +3162,38 @@ impl App {
                             painter.circle_stroke(s, 7.0, egui::Stroke::new(2.0_f32, egui::Color32::YELLOW));
                         }
                     }
-                    Module::Fluid => {}
+                    Module::Fluid => {
+                        // Emitter markers: dye-coloured ring + jet
+                        // direction tick; the selected emitter gets
+                        // a larger white ring. Disabled emitters are
+                        // drawn dimmed.
+                        for (i, e) in self.emitters.iter().enumerate() {
+                            let p = to_screen(e.x, e.y);
+                            let col = if e.enabled {
+                                egui::Color32::from_rgb(
+                                    (e.color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (e.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (e.color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                )
+                            } else {
+                                egui::Color32::from_gray(120)
+                            };
+                            let radius = if i == self.selected_emitter { 9.0 } else { 6.0 };
+                            painter.circle_stroke(p, radius, egui::Stroke::new(2.0_f32, col));
+                            let (dx, dy) = e.dir();
+                            painter.line_segment(
+                                [p, p + egui::vec2(dx * 16.0, dy * 16.0)],
+                                egui::Stroke::new(2.0_f32, col),
+                            );
+                            painter.text(
+                                p + egui::vec2(11.0, -6.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("E{}", i + 1),
+                                egui::FontId::proportional(12.0),
+                                col,
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -3114,15 +3314,19 @@ impl App {
                 label: Some("frame encoder"),
             });
 
+        // Boundary-data rebuild triggers (v0.7): 2D bytes depend on
+        // obstacles + material map + outer material; 3D bytes on
+        // voxels + face materials. Material-table edits (custom
+        // alphas) only re-upload the table, but rebuilding the
+        // bytes then is harmless and keeps the triggers simple.
+        let boundary2d_changed = self.obstacles_dirty || self.materials_dirty;
+        let boundary3d_changed = self.voxels_dirty || self.materials_dirty;
         if self.obstacles_dirty {
             if let Some(w) = &self.wave {
                 w.upload_obstacles(&self.queue, &self.obstacles);
             }
             if let Some(f) = &self.fluid {
                 f.upload_obstacles(&self.queue, &self.obstacles);
-            }
-            if let Some(a) = &self.acoustic {
-                a.upload_obstacles(&self.queue, &self.obstacles);
             }
             self.cpu_wave.set_obstacles(&self.obstacles);
             self.cpu_fluid.set_obstacles(&self.obstacles);
@@ -3131,7 +3335,6 @@ impl App {
         }
         if self.materials_dirty {
             if let Some(a) = &self.acoustic {
-                a.upload_material_map(&self.queue, &self.material_map);
                 a.upload_materials(&self.queue, &self.material_table());
             }
             if let Some(a3) = &self.acoustic3d {
@@ -3151,6 +3354,25 @@ impl App {
             }
             self.cpu_acoustic3d.set_voxels(&self.voxels);
             self.voxels_dirty = false;
+        }
+        if boundary2d_changed {
+            if let Some(a) = &self.acoustic {
+                let bytes = boundary_bytes_2d(
+                    &self.obstacles,
+                    &self.material_map,
+                    self.outer_material,
+                    self.grid,
+                    self.grid,
+                );
+                a.upload_boundary(&self.queue, &bytes);
+            }
+        }
+        if boundary3d_changed {
+            if let Some(a3) = &self.acoustic3d {
+                let bytes =
+                    boundary_bytes_3d(&self.voxels, &self.face_materials, self.grid3d);
+                a3.upload_boundary(&self.queue, &bytes);
+            }
         }
         if self.particles_reset {
             self.cpu_fluid.reset_particles(self.particle_count as usize);
@@ -3177,6 +3399,7 @@ impl App {
             self.cpu_acoustic.clear();
             self.cpu_acoustic3d.clear();
             self.reset_acoustic_state();
+            self.fluid_sim_time = 0.0;
             self.reset_requested = false;
             if self.backend == Backend::Cpu {
                 // Show the cleared field immediately, even while paused.
@@ -3275,7 +3498,12 @@ impl App {
                             p.splat_b = b;
                         }
                     }
+                    // Emitters inject every step and substep (v0.7);
+                    // the manual splat only on the first substep.
+                    p.set_emitters(&self.emitters);
+                    p.emitter_sim_time = self.fluid_sim_time;
                     self.cpu_fluid.step(&p, self.fluid_jacobi);
+                    self.fluid_sim_time += p.dt;
                     if self.particles_on {
                         self.cpu_fluid.advect_particles(p.dt, self.particle_lifetime);
                     }
@@ -3284,7 +3512,9 @@ impl App {
                         let mut p2 = p;
                         p2.splat_active = 0.0;
                         for _ in 1..self.fluid_substeps {
+                            p2.emitter_sim_time = self.fluid_sim_time;
                             self.cpu_fluid.step(&p2, self.fluid_jacobi);
+                            self.fluid_sim_time += p2.dt;
                             if self.particles_on {
                                 self.cpu_fluid.advect_particles(p2.dt, self.particle_lifetime);
                             }
@@ -3293,6 +3523,7 @@ impl App {
                 }
                 Module::Acoustic => {
                     let steps = if was_single_step { 1 } else { self.step_budget };
+                    self.acoustic_steps_last_frame = steps;
                     if self.acoustic_3d {
                         let g = self.acoustic_grid3d();
                         for _ in 0..steps {
@@ -3302,7 +3533,6 @@ impl App {
                             p.coef_y = g.coef_y;
                             p.coef_z = g.coef_z;
                             p.filter_k = boundary_filter_k(g.dt_s);
-                            p.set_face_materials(&self.face_materials);
                             p.listener_count = self.listeners3d.len() as u32;
                             for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
                                 p.set_listener(i, lx, ly, lz);
@@ -3350,7 +3580,6 @@ impl App {
                             p.coef_x = ag.coef_x;
                             p.coef_y = ag.coef_y;
                             p.filter_k = boundary_filter_k(ag.dt_s);
-                            p.outer_material = self.outer_material as u32;
                             p.listener_count = self.listeners.len() as u32;
                             for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
                                 p.set_listener(i, lx, ly);
@@ -3478,24 +3707,31 @@ impl App {
                     };
                     p.particle_lifetime = self.particle_lifetime;
                     p.particle_color_mode = if self.particle_color_speed { 1 } else { 0 };
+                    // Emitters inject every step and substep (v0.7).
+                    p.set_emitters(&self.emitters);
                     // use_gpu guarantees the Fluid GPU sim exists here.
                     if let Some(fluid) = self.fluid.as_mut() {
                         p.particle_frame = self.particle_frame;
                         self.particle_frame = self.particle_frame.wrapping_add(1);
+                        p.emitter_sim_time = self.fluid_sim_time;
                         fluid.step(&self.queue, &mut encoder, &p, self.fluid_jacobi);
+                        self.fluid_sim_time += p.dt;
                         if self.fluid_substeps > 1 {
                             let mut p2 = p;
                             p2.splat_active = 0.0;
                             for _ in 1..self.fluid_substeps {
                                 p2.particle_frame = self.particle_frame;
                                 self.particle_frame = self.particle_frame.wrapping_add(1);
+                                p2.emitter_sim_time = self.fluid_sim_time;
                                 fluid.step(&self.queue, &mut encoder, &p2, self.fluid_jacobi);
+                                self.fluid_sim_time += p2.dt;
                             }
                         }
                     }
                 }
                 Module::Acoustic => {
                     let steps = if was_single_step { 1 } else { self.step_budget };
+                    self.acoustic_steps_last_frame = steps;
                     // use_gpu guarantees the active dimension's GPU sim
                     // exists here. The shader records the listener
                     // sample every step into the on-device history
@@ -3509,7 +3745,6 @@ impl App {
                             p.coef_y = g.coef_y;
                             p.coef_z = g.coef_z;
                             p.filter_k = boundary_filter_k(g.dt_s);
-                            p.set_face_materials(&self.face_materials);
                             p.listener_count = self.listeners3d.len() as u32;
                             for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
                                 p.set_listener(i, lx, ly, lz);
@@ -3565,7 +3800,6 @@ impl App {
                             p.coef_x = ag.coef_x;
                             p.coef_y = ag.coef_y;
                             p.filter_k = boundary_filter_k(ag.dt_s);
-                            p.outer_material = self.outer_material as u32;
                             p.listener_count = self.listeners.len() as u32;
                             for (i, &(lx, ly)) in self.listeners.iter().enumerate() {
                                 p.set_listener(i, lx, ly);
@@ -3985,6 +4219,20 @@ pub fn run() {
         env!("CARGO_PKG_VERSION"),
         crate::log::path().display()
     ));
+    // CLI flags (v0.7): --cpu forces the CPU solvers (rendering
+    // still uses the best available adapter, including software
+    // rendering — the legacy-GPU path, e.g. Radeon HD 4850);
+    // --gpu prefers GPU compute. Default is Auto. Unknown flags
+    // are ignored.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let initial_mode = if args.iter().any(|a| a == "--cpu") {
+        ComputeMode::Cpu
+    } else if args.iter().any(|a| a == "--gpu") {
+        ComputeMode::Gpu
+    } else {
+        ComputeMode::Auto
+    };
+    crate::log::log(&format!("CLI args: {args:?} -> initial mode {initial_mode:?}"));
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
     let window = Arc::new(
         winit::window::WindowBuilder::new()
@@ -3994,7 +4242,7 @@ pub fn run() {
             .expect("window"),
     );
     crate::log::log("window created (winit)");
-    let mut app = pollster::block_on(App::new(window.clone()));
+    let mut app = pollster::block_on(App::new(window.clone(), initial_mode));
     crate::log::log(&format!(
         "App::new done: backend mode decided: mode={:?} backend={:?} adapter={:?}",
         app.mode, app.backend, app.adapter_name

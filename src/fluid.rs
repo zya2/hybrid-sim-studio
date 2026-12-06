@@ -3,12 +3,126 @@
 //! gradient subtraction. Velocity and dye ping-pong; pressure is cleared each
 //! step and iterated an even number of times so it always ends in buffer 0.
 
+use bytemuck::Zeroable;
+
 use crate::gpu;
 
 pub const PRESSURE_ITERATIONS: u32 = 20;
 
 /// Capacity of the GPU particle buffer (the UI offers up to this).
 pub const MAX_PARTICLES: u32 = 100_000;
+
+/// Maximum number of fluid emitters (v0.7).
+pub const MAX_EMITTERS: usize = 4;
+
+/// Emitter velocity forcing gain: per step a cell receives
+/// `dir * speed * fall * (dt * 60) * EMITTER_VEL_GAIN` velocity.
+/// Shared verbatim by the WGSL splat shader and the CPU solver.
+pub const EMITTER_VEL_GAIN: f32 = 0.05;
+/// Emitter dye injection gain: per step a cell receives
+/// `colour * dye_amount * fall * (dt * 60) * EMITTER_DYE_GAIN`
+/// (0.9 matches the manual splat's dye strength at dt = 1/60).
+pub const EMITTER_DYE_GAIN: f32 = 0.9;
+
+/// One continuous fluid emitter (v0.7): a fixed jet source that
+/// injects velocity and dye every step, unlike the manual mouse
+/// splat. `angle_deg` is measured in screen space: 0 = east (+x),
+/// 90 = south (+y, down-screen). In pulse mode the emitter is
+/// only active during the `duty` fraction of each `period_s`
+/// cycle (sim-time based).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Emitter {
+    pub enabled: bool,
+    /// Position in grid cells.
+    pub x: f32,
+    pub y: f32,
+    pub angle_deg: f32,
+    /// Jet speed in cells/s (forcing strength, see EMITTER_VEL_GAIN).
+    pub speed: f32,
+    /// Gaussian falloff radius in cells (same kernel as the splat).
+    pub radius: f32,
+    /// Dye injection amount multiplier.
+    pub dye_amount: f32,
+    pub color: [f32; 3],
+    /// false = continuous, true = pulsed.
+    pub pulse: bool,
+    pub period_s: f32,
+    pub duty: f32,
+}
+
+impl Emitter {
+    /// Default emitter placed at (x, y) with the given dye colour.
+    pub fn new(x: f32, y: f32, color: [f32; 3]) -> Self {
+        Self {
+            enabled: true,
+            x,
+            y,
+            angle_deg: 0.0,
+            speed: 80.0,
+            radius: 6.0,
+            dye_amount: 1.0,
+            color,
+            pulse: false,
+            period_s: 1.0,
+            duty: 0.5,
+        }
+    }
+
+    /// Unit direction vector for `angle_deg` (screen space).
+    pub fn dir(&self) -> (f32, f32) {
+        let a = self.angle_deg.to_radians();
+        (a.cos(), a.sin())
+    }
+
+    /// Whether the emitter injects at sim time `t` (seconds).
+    /// Continuous emitters are always active; pulsed ones only
+    /// during the duty fraction of the period. Duty 0 = never.
+    /// The solvers evaluate the same test from the uniform form;
+    /// this is the app-level statement of the rule (unit-tested).
+    #[allow(dead_code)]
+    pub fn is_active_at(&self, t: f32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if !self.pulse {
+            return true;
+        }
+        if self.period_s <= 0.0 {
+            return true;
+        }
+        (t / self.period_s).fract() < self.duty
+    }
+
+    fn to_uniform(&self) -> EmitterUniform {
+        let (dx, dy) = self.dir();
+        EmitterUniform {
+            pos_dir: [self.x, self.y, dx, dy],
+            color: [self.color[0], self.color[1], self.color[2], self.dye_amount],
+            misc: [self.radius, self.speed, self.period_s, self.duty],
+            active: [
+                if self.enabled { 1.0 } else { 0.0 },
+                if self.pulse { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        }
+    }
+}
+
+/// GPU uniform form of one emitter (4 vec4s = 64 bytes; the WGSL
+/// `Emitter` struct in fluid_common.wgsl mirrors this layout).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct EmitterUniform {
+    /// x, y, dir_x, dir_y.
+    pub pos_dir: [f32; 4],
+    /// r, g, b, dye_amount.
+    pub color: [f32; 4],
+    /// radius, speed, period_s, duty.
+    pub misc: [f32; 4],
+    /// enabled (0/1), pulse mode (0/1), pad, pad.
+    pub active: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -39,6 +153,30 @@ pub struct FluidParams {
     /// 0 = white, 1 = colour by speed.
     pub particle_color_mode: u32,
     pub _pad2: f32,
+    /// Fluid sim clock in seconds (drives emitter pulse phases, v0.7).
+    pub emitter_sim_time: f32,
+    pub _pad3: f32,
+    pub _pad4: f32,
+    pub _pad5: f32,
+    /// Emitter uniform array (v0.7); disabled slots have
+    /// active[0] = 0 and are skipped by the shader.
+    pub emitters: [EmitterUniform; MAX_EMITTERS],
+}
+
+impl FluidParams {
+    /// Fill the emitter uniform array from the app-level emitters.
+    pub fn set_emitters(&mut self, emitters: &[Emitter]) {
+        self.emitters = [EmitterUniform::zeroed(); MAX_EMITTERS];
+        for (i, e) in emitters.iter().take(MAX_EMITTERS).enumerate() {
+            self.emitters[i] = e.to_uniform();
+        }
+    }
+
+    /// True when at least one emitter slot is enabled (the splat
+    /// pass must run even without a manual mouse splat).
+    pub fn any_emitter_enabled(&self) -> bool {
+        self.emitters.iter().any(|e| e.active[0] != 0.0)
+    }
 }
 
 impl Default for FluidParams {
@@ -64,6 +202,11 @@ impl Default for FluidParams {
             particle_frame: 0,
             particle_color_mode: 1,
             _pad2: 0.0,
+            emitter_sim_time: 0.0,
+            _pad3: 0.0,
+            _pad4: 0.0,
+            _pad5: 0.0,
+            emitters: [EmitterUniform::zeroed(); MAX_EMITTERS],
         }
     }
 }
@@ -371,8 +514,9 @@ impl FluidSim {
             label: Some("fluid step"),
             timestamp_writes: None,
         });
-        // 1. Splat (mouse force + dye) into current buffers.
-        if params.splat_active != 0.0 {
+        // 1. Splat (mouse force + dye) and emitters (v0.7) into
+        // current buffers. The pass runs when either is active.
+        if params.splat_active != 0.0 || params.any_emitter_enabled() {
             gpu::dispatch(&mut pass, &self.splat_pipeline, &self.splat_bgs[self.vel_cur], w, h);
         }
         // 2. Advect velocity (ping-pong).

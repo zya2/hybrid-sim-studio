@@ -170,12 +170,13 @@ pub fn acoustic_grid_params_3d(
 
 /// Estimated memory of the 3D sim state in MB (10^6 bytes): three
 /// f32 field buffers + one f32 boundary-filter state buffer
-/// (4 * n^3 * 4 B), the packed voxel map (n^3 B), and the listener
-/// history ring buffers. Shown in the UI so users can judge the
-/// 256^3 setting before selecting it.
+/// (4 * n^3 * 4 B), the packed voxel map and the packed boundary
+/// bytes (2 * n^3 B, v0.7), and the listener history ring
+/// buffers. Shown in the UI so users can judge the 256^3 setting
+/// before selecting it.
 pub fn acoustic3d_memory_mb(n: u32) -> f32 {
     let cells = (n as u64) * (n as u64) * (n as u64);
-    let bytes = cells * 4 * 4 + cells + (HISTORY_CAP as u64) * (MAX_LISTENERS as u64) * 4;
+    let bytes = cells * 4 * 4 + cells * 2 + (HISTORY_CAP as u64) * (MAX_LISTENERS as u64) * 4;
     bytes as f32 / 1_000_000.0
 }
 
@@ -324,6 +325,150 @@ pub fn boundary_filter_step(state: &mut f32, p: f32, k: f32, alpha_low: f32, alp
     let p_low = *state;
     let p_high = p - *state;
     p - 0.5 * (alpha_low * p_low + alpha_high * p_high)
+}
+
+// ------------------------------------------------------------------
+// Precomputed per-cell boundary data (v0.7 performance work).
+//
+// Instead of searching neighbouring walls/materials on every step
+// (6 voxel reads + face checks per cell in 3D), the boundary
+// classification is computed once whenever the geometry or the
+// boundary material assignment changes, and stored as one byte
+// per cell:
+//   BOUNDARY_INTERIOR (0)  free cell, no boundary loss
+//   BOUNDARY_WALL     (1)  wall cell (pressure pinned to 0)
+//   v >= 2                 boundary-adjacent free cell; the
+//                          boundary filter uses material id v - 2
+// The byte map is packed 4-per-u32 for the GPU shaders (same
+// packing as the voxel map) and used directly by the CPU solvers,
+// so both backends share one boundary definition. Interior cells
+// (the vast majority) take a single byte test and skip all filter
+// math.
+// ------------------------------------------------------------------
+
+pub const BOUNDARY_INTERIOR: u8 = 0;
+pub const BOUNDARY_WALL: u8 = 1;
+
+/// Encode a boundary material id as a boundary byte (id + 2,
+/// saturated so it never collides with the sentinels).
+pub fn boundary_byte_for_material(material_id: usize) -> u8 {
+    (material_id.min(253) + 2) as u8
+}
+
+/// Material id encoded in a boundary byte (>= 2), else None.
+pub fn boundary_byte_material(byte: u8) -> Option<usize> {
+    if byte >= 2 {
+        Some((byte - 2) as usize)
+    } else {
+        None
+    }
+}
+
+/// 2D boundary bytes from the obstacle bitmap + material map.
+/// Neighbour order: left, right, down, up (first wall wins);
+/// cells on the outer edge use `outer_material`.
+pub fn boundary_bytes_2d(
+    obstacles: &[f32],
+    material_map: &[u8],
+    outer_material: usize,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let (w, h) = (w as i32, h as i32);
+    let idx = |x: i32, y: i32| -> usize {
+        let cx = x.clamp(0, w - 1) as usize;
+        let cy = y.clamp(0, h - 1) as usize;
+        cy * w as usize + cx
+    };
+    let mut out = vec![BOUNDARY_INTERIOR; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = idx(x, y);
+            if obstacles.get(i).copied().unwrap_or(0.0) > 0.5 {
+                out[i] = BOUNDARY_WALL;
+                continue;
+            }
+            let mut byte = BOUNDARY_INTERIOR;
+            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                let ni = idx(nx, ny);
+                if obstacles.get(ni).copied().unwrap_or(0.0) > 0.5 {
+                    byte = boundary_byte_for_material(
+                        material_map.get(ni).copied().unwrap_or(0) as usize,
+                    );
+                    break;
+                }
+            }
+            if byte == BOUNDARY_INTERIOR && (x == 0 || y == 0 || x == w - 1 || y == h - 1) {
+                byte = boundary_byte_for_material(outer_material);
+            }
+            out[i] = byte;
+        }
+    }
+    out
+}
+
+/// 3D boundary bytes from the voxel map + room-face materials.
+/// Neighbour order: -x, +x, -y, +y, -z, +z (first wall wins);
+/// voxels on an outer face use that face's material, checked in
+/// the order x-, x+, y-, y+, z-, z+.
+pub fn boundary_bytes_3d(voxels: &[u8], face_materials: &[usize; 6], n: u32) -> Vec<u8> {
+    let n = n as i32;
+    let idx = |x: i32, y: i32, z: i32| -> usize {
+        let cx = x.clamp(0, n - 1) as usize;
+        let cy = y.clamp(0, n - 1) as usize;
+        let cz = z.clamp(0, n - 1) as usize;
+        (cz * n as usize + cy) * n as usize + cx
+    };
+    let mut out = vec![BOUNDARY_INTERIOR; (n * n * n) as usize];
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let i = idx(x, y, z);
+                if voxels.get(i).copied().unwrap_or(0) > 0 {
+                    out[i] = BOUNDARY_WALL;
+                    continue;
+                }
+                let mut byte = BOUNDARY_INTERIOR;
+                for (nx, ny, nz) in [
+                    (x - 1, y, z),
+                    (x + 1, y, z),
+                    (x, y - 1, z),
+                    (x, y + 1, z),
+                    (x, y, z - 1),
+                    (x, y, z + 1),
+                ] {
+                    let v = voxels.get(idx(nx, ny, nz)).copied().unwrap_or(0);
+                    if v > 0 {
+                        byte = boundary_byte_for_material((v - 1) as usize);
+                        break;
+                    }
+                }
+                if byte == BOUNDARY_INTERIOR {
+                    let m = n - 1;
+                    let face = if x == 0 {
+                        Some(0)
+                    } else if x == m {
+                        Some(1)
+                    } else if y == 0 {
+                        Some(2)
+                    } else if y == m {
+                        Some(3)
+                    } else if z == 0 {
+                        Some(4)
+                    } else if z == m {
+                        Some(5)
+                    } else {
+                        None
+                    };
+                    if let Some(f) = face {
+                        byte = boundary_byte_for_material(face_materials[f]);
+                    }
+                }
+                out[i] = byte;
+            }
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------
@@ -840,8 +985,9 @@ pub struct AcousticParams {
     pub osc_radius: f32,
     /// Number of active listeners (1..=MAX_LISTENERS).
     pub listener_count: u32,
-    /// Material id applied at the outer boundary.
-    pub outer_material: u32,
+    /// Unused since v0.7: the outer-boundary material is baked
+    /// into the precomputed boundary bytes (see boundary_bytes_2d).
+    pub _pad_outer: u32,
     pub step_index: u32,
     pub history_cap: u32,
     pub _pad0: u32,
@@ -870,7 +1016,7 @@ impl Default for AcousticParams {
             osc_y: 0.0,
             osc_radius: 3.0,
             listener_count: 1,
-            outer_material: 0,
+            _pad_outer: 0,
             step_index: 0,
             history_cap: HISTORY_CAP as u32,
             _pad0: 0,
@@ -895,9 +1041,10 @@ pub struct AcousticSim {
     pub width: u32,
     pub height: u32,
     fields: [wgpu::Buffer; 3],
-    obstacle: wgpu::Buffer,
-    /// Material id per cell (u32); only obstacle cells are read.
-    material_map: wgpu::Buffer,
+    /// Precomputed boundary bytes packed 4-per-u32 (v0.7, see
+    /// boundary_bytes_2d): 0 = interior, 1 = wall, v >= 2 =
+    /// boundary cell with material id v - 2.
+    boundary: wgpu::Buffer,
     /// (alpha_low, alpha_high) per material id, 16 slots.
     materials: wgpu::Buffer,
     /// One-pole filter state per cell (boundary cells only).
@@ -918,8 +1065,7 @@ impl AcousticSim {
             gpu::storage_buffer(device, "acoustic field 1", n * 4, true),
             gpu::storage_buffer(device, "acoustic field 2", n * 4, true),
         ];
-        let obstacle = gpu::storage_buffer(device, "acoustic obstacle", n * 4, false);
-        let material_map = gpu::storage_buffer(device, "acoustic material map", n * 4, false);
+        let boundary = gpu::storage_buffer(device, "acoustic boundary", n.div_ceil(4) * 4, false);
         let materials = gpu::storage_buffer(device, "acoustic materials", 16 * 8, false);
         let filter_state = gpu::storage_buffer(device, "acoustic filter state", n * 4, false);
         let history = gpu::storage_buffer(
@@ -945,8 +1091,7 @@ impl AcousticSim {
                 gpu::storage_tex_entry(5),
                 gpu::buf_entry(6, false, false),
                 gpu::buf_entry(7, true, false),
-                gpu::buf_entry(8, true, false),
-                gpu::buf_entry(9, false, false),
+                gpu::buf_entry(8, false, false),
             ],
         );
         let pipeline = gpu::compute_pipeline(
@@ -966,16 +1111,15 @@ impl AcousticSim {
                     wgpu::BindGroupEntry { binding: 0, resource: gpu::buf_res(&fields[c]) },
                     wgpu::BindGroupEntry { binding: 1, resource: gpu::buf_res(&fields[p]) },
                     wgpu::BindGroupEntry { binding: 2, resource: gpu::buf_res(&fields[nx]) },
-                    wgpu::BindGroupEntry { binding: 3, resource: gpu::buf_res(&obstacle) },
+                    wgpu::BindGroupEntry { binding: 3, resource: gpu::buf_res(&boundary) },
                     wgpu::BindGroupEntry { binding: 4, resource: gpu::buf_res(&uniform) },
                     wgpu::BindGroupEntry {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(display_view),
                     },
                     wgpu::BindGroupEntry { binding: 6, resource: gpu::buf_res(&history) },
-                    wgpu::BindGroupEntry { binding: 7, resource: gpu::buf_res(&material_map) },
-                    wgpu::BindGroupEntry { binding: 8, resource: gpu::buf_res(&materials) },
-                    wgpu::BindGroupEntry { binding: 9, resource: gpu::buf_res(&filter_state) },
+                    wgpu::BindGroupEntry { binding: 7, resource: gpu::buf_res(&materials) },
+                    wgpu::BindGroupEntry { binding: 8, resource: gpu::buf_res(&filter_state) },
                 ],
             )
         });
@@ -984,8 +1128,7 @@ impl AcousticSim {
             width,
             height,
             fields,
-            obstacle,
-            material_map,
+            boundary,
             materials,
             filter_state,
             history,
@@ -996,15 +1139,13 @@ impl AcousticSim {
         }
     }
 
-    pub fn upload_obstacles(&self, queue: &wgpu::Queue, data: &[f32]) {
-        queue.write_buffer(&self.obstacle, 0, bytemuck::cast_slice(data));
-    }
-
-    /// Upload the per-cell material ids (one byte per cell in the
-    /// app; widened to u32 here for the shader).
-    pub fn upload_material_map(&self, queue: &wgpu::Queue, data: &[u8]) {
-        let widened: Vec<u32> = data.iter().map(|&b| b as u32).collect();
-        queue.write_buffer(&self.material_map, 0, bytemuck::cast_slice(&widened));
+    /// Upload the precomputed boundary bytes (one byte per cell;
+    /// packed 4-per-u32 here). Recompute via boundary_bytes_2d
+    /// whenever obstacles, the material map, or the outer
+    /// material change.
+    pub fn upload_boundary(&self, queue: &wgpu::Queue, bytes: &[u8]) {
+        let packed = pack_voxels(bytes);
+        queue.write_buffer(&self.boundary, 0, bytemuck::cast_slice(&packed));
     }
 
     /// Upload the material table as (alpha_low, alpha_high) pairs.
@@ -1037,7 +1178,7 @@ impl AcousticSim {
                 label: Some("acoustic step"),
                 timestamp_writes: None,
             });
-            gpu::dispatch(&mut pass, &self.pipeline, &self.bind_groups[self.rotation], self.width, self.height);
+            gpu::dispatch_wg(&mut pass, &self.pipeline, &self.bind_groups[self.rotation], self.width, self.height, 16, 16);
         }
         self.rotation = (self.rotation + 1) % 3;
     }
@@ -1136,9 +1277,9 @@ pub struct Acoustic3dParams {
     /// SlicePlane::index (0 = XY, 1 = XZ, 2 = YZ).
     pub slice_plane: u32,
     pub slice_index: u32,
-    /// Face material ids [x-, x+, y-, y+, z-, z+] + 2 pad words
-    /// (two vec4s in WGSL).
-    pub face_materials: [u32; 8],
+    /// Unused since v0.7: room-face materials are baked into the
+    /// precomputed boundary bytes (see boundary_bytes_3d).
+    pub _pad_faces: [u32; 8],
     /// Listener (x, y, z, pad) vec4s, MAX_LISTENERS entries.
     pub listeners: [u32; MAX_LISTENERS * 4],
 }
@@ -1166,7 +1307,7 @@ impl Default for Acoustic3dParams {
             history_cap: HISTORY_CAP as u32,
             slice_plane: 0,
             slice_index: 0,
-            face_materials: [0; 8],
+            _pad_faces: [0; 8],
             listeners: [0; MAX_LISTENERS * 4],
         }
     }
@@ -1178,12 +1319,6 @@ impl Acoustic3dParams {
             self.listeners[i * 4] = x;
             self.listeners[i * 4 + 1] = y;
             self.listeners[i * 4 + 2] = z;
-        }
-    }
-
-    pub fn set_face_materials(&mut self, faces: &[usize; 6]) {
-        for (i, &f) in faces.iter().enumerate() {
-            self.face_materials[i] = f as u32;
         }
     }
 }
@@ -1211,8 +1346,13 @@ pub struct Acoustic3dSliceParams {
 pub struct Acoustic3dSim {
     pub n: u32,
     fields: [wgpu::Buffer; 3],
-    /// Packed voxel map (see pack_voxels).
+    /// Packed voxel map (see pack_voxels); used by the slice
+    /// extraction pass for wall colouring.
     voxels: wgpu::Buffer,
+    /// Precomputed boundary bytes packed 4-per-u32 (v0.7, see
+    /// boundary_bytes_3d): 0 = interior, 1 = wall, v >= 2 =
+    /// boundary voxel with material id v - 2.
+    boundary: wgpu::Buffer,
     /// (alpha_low, alpha_high) per material id, 16 slots.
     materials: wgpu::Buffer,
     /// One-pole filter state per voxel (boundary voxels only).
@@ -1238,6 +1378,7 @@ impl Acoustic3dSim {
             gpu::storage_buffer(device, "acoustic3d field 2", cells * 4, true),
         ];
         let voxels = gpu::storage_buffer(device, "acoustic3d voxels", cells.div_ceil(4) * 4, false);
+        let boundary = gpu::storage_buffer(device, "acoustic3d boundary", cells.div_ceil(4) * 4, false);
         let materials = gpu::storage_buffer(device, "acoustic3d materials", 16 * 8, false);
         let filter_state = gpu::storage_buffer(device, "acoustic3d filter state", cells * 4, false);
         let history = gpu::storage_buffer(
@@ -1282,7 +1423,7 @@ impl Acoustic3dSim {
                     wgpu::BindGroupEntry { binding: 0, resource: gpu::buf_res(&fields[c]) },
                     wgpu::BindGroupEntry { binding: 1, resource: gpu::buf_res(&fields[p]) },
                     wgpu::BindGroupEntry { binding: 2, resource: gpu::buf_res(&fields[nx]) },
-                    wgpu::BindGroupEntry { binding: 3, resource: gpu::buf_res(&voxels) },
+                    wgpu::BindGroupEntry { binding: 3, resource: gpu::buf_res(&boundary) },
                     wgpu::BindGroupEntry { binding: 4, resource: gpu::buf_res(&uniform) },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -1341,6 +1482,7 @@ impl Acoustic3dSim {
             n,
             fields,
             voxels,
+            boundary,
             materials,
             filter_state,
             history,
@@ -1389,6 +1531,14 @@ impl Acoustic3dSim {
         queue.write_buffer(&self.voxels, 0, bytemuck::cast_slice(&packed));
     }
 
+    /// Upload the precomputed boundary bytes (one byte per voxel;
+    /// packed here). Recompute via boundary_bytes_3d whenever the
+    /// voxel map or the room-face materials change.
+    pub fn upload_boundary(&self, queue: &wgpu::Queue, bytes: &[u8]) {
+        let packed = pack_voxels(bytes);
+        queue.write_buffer(&self.boundary, 0, bytemuck::cast_slice(&packed));
+    }
+
     /// Upload the material table as (alpha_low, alpha_high) pairs.
     pub fn upload_materials(&self, queue: &wgpu::Queue, table: &[(f32, f32)]) {
         let mut padded = [[0.0f32; 2]; 16];
@@ -1419,7 +1569,7 @@ impl Acoustic3dSim {
                 label: Some("acoustic3d step"),
                 timestamp_writes: None,
             });
-            gpu::dispatch_3d(&mut pass, &self.pipeline, &self.bind_groups[self.rotation], self.n);
+            gpu::dispatch_3d(&mut pass, &self.pipeline, &self.bind_groups[self.rotation], self.n, (8, 8, 4));
         }
         self.rotation = (self.rotation + 1) % 3;
     }

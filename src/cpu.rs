@@ -259,6 +259,24 @@ impl CpuFluidSim {
         self.dye.iter().map(|d| d[0] + d[1] + d[2]).sum()
     }
 
+    /// Dye-mass-weighted mean x position (cells). Diagnostic
+    /// helper, exercised by the emitter unit tests.
+    #[allow(dead_code)]
+    pub fn dye_centroid_x(&self) -> f32 {
+        let w = self.width as usize;
+        let (mut mass, mut moment) = (0.0f64, 0.0f64);
+        for (i, d) in self.dye.iter().enumerate() {
+            let m = (d[0] + d[1] + d[2]) as f64;
+            mass += m;
+            moment += m * (i % w) as f64;
+        }
+        if mass > 0.0 {
+            (moment / mass) as f32
+        } else {
+            0.0
+        }
+    }
+
     /// Diagnostic helper, exercised by the unit tests.
     #[allow(dead_code)]
     pub fn all_finite(&self) -> bool {
@@ -375,27 +393,75 @@ impl CpuFluidSim {
         self.pressure[0].par_iter_mut().for_each(|v| *v = 0.0);
         self.pressure[1].par_iter_mut().for_each(|v| *v = 0.0);
 
-        // 1. Splat (in place).
-        if params.splat_active != 0.0 {
+        // 1. Splat (manual mouse) + emitters (v0.7), in place.
+        // Mirrors fluid_splat.wgsl exactly, including the emitter
+        // pulse phase test and the fall < 0.001 cutoff.
+        if params.splat_active != 0.0 || params.any_emitter_enabled() {
+            let splat_on = params.splat_active != 0.0;
             let r2 = (params.splat_radius * params.splat_radius).max(1.0);
             let (sx, sy) = (params.splat_x, params.splat_y);
             let (sdx, sdy) = (params.splat_dx, params.splat_dy);
             let (sr, sg, sb) = (params.splat_r, params.splat_g, params.splat_b);
+            let gain = params.dt * 60.0;
+            let sim_time = params.emitter_sim_time;
+            // Pre-resolve which emitters inject this step.
+            let mut emitters: Vec<(f32, f32, f32, f32, f32, f32, [f32; 3], f32)> = Vec::new();
+            for em in params.emitters.iter() {
+                if em.active[0] == 0.0 {
+                    continue;
+                }
+                if em.active[1] != 0.0 {
+                    let period = em.misc[2];
+                    if period > 0.0 && (sim_time / period).fract() >= em.misc[3] {
+                        continue;
+                    }
+                }
+                emitters.push((
+                    em.pos_dir[0],
+                    em.pos_dir[1],
+                    em.pos_dir[2],
+                    em.pos_dir[3],
+                    (em.misc[0] * em.misc[0]).max(1.0),
+                    em.misc[1],
+                    [em.color[0], em.color[1], em.color[2]],
+                    em.color[3],
+                ));
+            }
             self.vel
                 .par_chunks_mut(wu)
                 .zip(self.dye.par_chunks_mut(wu))
                 .enumerate()
                 .for_each(|(y, (vrow, drow))| {
                     for x in 0..wu {
-                        let dx = x as f32 - sx;
-                        let dy = y as f32 - sy;
-                        let fall = (-(dx * dx + dy * dy) / r2).exp();
-                        vrow[x][0] += sdx * fall * 220.0;
-                        vrow[x][1] += sdy * fall * 220.0;
-                        drow[x][0] += sr * fall * 0.9;
-                        drow[x][1] += sg * fall * 0.9;
-                        drow[x][2] += sb * fall * 0.9;
-                        drow[x][3] += fall * 0.9;
+                        let px = x as f32;
+                        let py = y as f32;
+                        if splat_on {
+                            let dx = px - sx;
+                            let dy = py - sy;
+                            let fall = (-(dx * dx + dy * dy) / r2).exp();
+                            vrow[x][0] += sdx * fall * 220.0;
+                            vrow[x][1] += sdy * fall * 220.0;
+                            drow[x][0] += sr * fall * 0.9;
+                            drow[x][1] += sg * fall * 0.9;
+                            drow[x][2] += sb * fall * 0.9;
+                            drow[x][3] += fall * 0.9;
+                        }
+                        for &(ex, ey, edx, edy, er2, speed, color, amount) in &emitters {
+                            let dx = px - ex;
+                            let dy = py - ey;
+                            let fall = (-(dx * dx + dy * dy) / er2).exp();
+                            if fall < 0.001 {
+                                continue;
+                            }
+                            let vf = speed * fall * gain * crate::fluid::EMITTER_VEL_GAIN;
+                            vrow[x][0] += edx * vf;
+                            vrow[x][1] += edy * vf;
+                            let df = amount * fall * gain * crate::fluid::EMITTER_DYE_GAIN;
+                            drow[x][0] += color[0] * df;
+                            drow[x][1] += color[1] * df;
+                            drow[x][2] += color[2] * df;
+                            drow[x][3] += df;
+                        }
                     }
                 });
         }
@@ -625,9 +691,11 @@ pub struct CpuAcousticSim {
     materials: Vec<(f32, f32)>,
     /// Material id applied at the outer boundary.
     outer_material: usize,
-    /// Precomputed boundary alphas per cell; None = not a boundary
-    /// cell. Rebuilt whenever obstacles/materials change.
-    boundary: Vec<Option<(f32, f32)>>,
+    /// Precomputed boundary bytes per cell (v0.7, see
+    /// acoustic::boundary_bytes_2d): 0 = interior, 1 = wall,
+    /// v >= 2 = boundary cell with material id v - 2. Rebuilt
+    /// whenever obstacles/materials change.
+    boundary: Vec<u8>,
     /// One-pole filter state per cell (boundary cells only).
     filter_state: Vec<f32>,
 }
@@ -648,7 +716,7 @@ impl CpuAcousticSim {
                 .map(|m| (m.alpha_low(), m.alpha_high()))
                 .collect(),
             outer_material: 0,
-            boundary: vec![None; n],
+            boundary: vec![crate::acoustic::BOUNDARY_INTERIOR; n],
             filter_state: vec![0.0; n],
         };
         sim.recompute_boundary();
@@ -678,53 +746,23 @@ impl CpuAcousticSim {
         }
     }
 
-    /// Rebuild the per-cell boundary alphas from the current
-    /// obstacle/material state.
+    /// Rebuild the per-cell boundary bytes from the current
+    /// obstacle/material state (shared definition with the GPU
+    /// path, see acoustic::boundary_bytes_2d).
     fn recompute_boundary(&mut self) {
-        let (w, h) = (self.width, self.height);
-        let obstacle = &self.obstacle;
-        let material_map = &self.material_map;
-        let materials = &self.materials;
-        let outer = materials
-            .get(self.outer_material)
-            .copied()
-            .unwrap_or((0.0, 0.0));
-        let alpha_of = |id: u8| -> (f32, f32) {
-            materials.get(id as usize).copied().unwrap_or((0.0, 0.0))
-        };
-        self.boundary
-            .par_chunks_mut(w as usize)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let y = y as i32;
-                for (x, out) in row.iter_mut().enumerate() {
-                    let x = x as i32;
-                    let i = clamp_idx(x, y, w, h);
-                    if obstacle[i] > 0.5 {
-                        *out = None;
-                        continue;
-                    }
-                    // Neighbour order: left, right, down, up (as WGSL).
-                    let mut found: Option<(f32, f32)> = None;
-                    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-                        let ni = clamp_idx(nx, ny, w, h);
-                        if obstacle[ni] > 0.5 {
-                            found = Some(alpha_of(material_map[ni]));
-                            break;
-                        }
-                    }
-                    *out = match found {
-                        Some(a) => Some(a),
-                        None => {
-                            if x == 0 || y == 0 || x == w as i32 - 1 || y == h as i32 - 1 {
-                                Some(outer)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                }
-            });
+        self.boundary = crate::acoustic::boundary_bytes_2d(
+            &self.obstacle,
+            &self.material_map,
+            self.outer_material,
+            self.width,
+            self.height,
+        );
+    }
+
+    /// Current precomputed boundary bytes (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn boundary_bytes(&self) -> &[u8] {
+        &self.boundary
     }
 
     pub fn clear(&mut self) {
@@ -751,8 +789,8 @@ impl CpuAcousticSim {
         let (w, h) = (self.width, self.height);
         let curr = &self.curr;
         let prev = &self.prev;
-        let obstacle = &self.obstacle;
         let boundary = &self.boundary;
+        let materials = &self.materials;
         let (coef_x, coef_y) = (params.coef_x, params.coef_y);
         let filter_k = params.filter_k;
         // filter_state is updated in place alongside `next`: zip the
@@ -766,7 +804,8 @@ impl CpuAcousticSim {
                 for (x, out) in row.iter_mut().enumerate() {
                     let x = x as i32;
                     let i = clamp_idx(x, y, w, h);
-                    if obstacle[i] > 0.5 {
+                    let bbyte = boundary[i];
+                    if bbyte == crate::acoustic::BOUNDARY_WALL {
                         *out = 0.0;
                         continue;
                     }
@@ -790,7 +829,11 @@ impl CpuAcousticSim {
                         let r2 = (params.osc_radius * params.osc_radius).max(1.0);
                         v += params.osc_value * (-(dx * dx + dy * dy) / r2).exp();
                     }
-                    if let Some((alpha_low, alpha_high)) = boundary[i] {
+                    if let Some(mat_id) = crate::acoustic::boundary_byte_material(bbyte) {
+                        let (alpha_low, alpha_high) = materials
+                            .get(mat_id)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
                         v = crate::acoustic::boundary_filter_step(
                             &mut srow[x as usize],
                             v,
@@ -855,10 +898,11 @@ pub struct CpuAcoustic3dSim {
     materials: Vec<(f32, f32)>,
     /// Material ids of the six outer faces [x-, x+, y-, y+, z-, z+].
     face_materials: [usize; 6],
-    /// Precomputed boundary material per voxel: 0xFF = not a
-    /// boundary voxel, otherwise the material id. Rebuilt whenever
-    /// voxels/materials/faces change.
-    boundary_mat: Vec<u8>,
+    /// Precomputed boundary bytes per voxel (v0.7, see
+    /// acoustic::boundary_bytes_3d): 0 = interior, 1 = wall,
+    /// v >= 2 = boundary voxel with material id v - 2. Rebuilt
+    /// whenever voxels/materials/faces change.
+    boundary: Vec<u8>,
     /// One-pole filter state per voxel (boundary voxels only).
     filter_state: Vec<f32>,
 }
@@ -877,7 +921,7 @@ impl CpuAcoustic3dSim {
                 .map(|m| (m.alpha_low(), m.alpha_high()))
                 .collect(),
             face_materials: [0; 6],
-            boundary_mat: vec![0xFF; cells],
+            boundary: vec![crate::acoustic::BOUNDARY_INTERIOR; cells],
             filter_state: vec![0.0; cells],
         };
         sim.recompute_boundary();
@@ -902,62 +946,17 @@ impl CpuAcoustic3dSim {
         }
     }
 
+    /// Rebuild the boundary bytes (shared definition with the GPU
+    /// path, see acoustic::boundary_bytes_3d).
     fn recompute_boundary(&mut self) {
-        let n = self.n;
-        let voxels = &self.voxels;
-        let faces = self.face_materials;
-        let plane = (n as usize) * (n as usize);
-        self.boundary_mat
-            .par_chunks_mut(plane)
-            .enumerate()
-            .for_each(|(z, slab)| {
-                let z = z as i32;
-                for (j, out) in slab.iter_mut().enumerate() {
-                    let x = (j % n as usize) as i32;
-                    let y = (j / n as usize) as i32;
-                    let i = clamp_idx3(x, y, z, n);
-                    if voxels[i] > 0 {
-                        *out = 0xFF;
-                        continue;
-                    }
-                    let mut found: Option<u8> = None;
-                    for (nx, ny, nz) in [
-                        (x - 1, y, z),
-                        (x + 1, y, z),
-                        (x, y - 1, z),
-                        (x, y + 1, z),
-                        (x, y, z - 1),
-                        (x, y, z + 1),
-                    ] {
-                        let v = voxels[clamp_idx3(nx, ny, nz, n)];
-                        if v > 0 {
-                            found = Some(v - 1);
-                            break;
-                        }
-                    }
-                    *out = match found {
-                        Some(id) => id,
-                        None => {
-                            let m = n as i32 - 1;
-                            if x == 0 {
-                                faces[0] as u8
-                            } else if x == m {
-                                faces[1] as u8
-                            } else if y == 0 {
-                                faces[2] as u8
-                            } else if y == m {
-                                faces[3] as u8
-                            } else if z == 0 {
-                                faces[4] as u8
-                            } else if z == m {
-                                faces[5] as u8
-                            } else {
-                                0xFF
-                            }
-                        }
-                    };
-                }
-            });
+        self.boundary =
+            crate::acoustic::boundary_bytes_3d(&self.voxels, &self.face_materials, self.n);
+    }
+
+    /// Current precomputed boundary bytes (diagnostics / tests).
+    #[allow(dead_code)]
+    pub fn boundary_bytes(&self) -> &[u8] {
+        &self.boundary
     }
 
     pub fn clear(&mut self) {
@@ -996,8 +995,7 @@ impl CpuAcoustic3dSim {
         let plane = (n as usize) * (n as usize);
         let curr = &self.curr;
         let prev = &self.prev;
-        let voxels = &self.voxels;
-        let boundary_mat = &self.boundary_mat;
+        let boundary = &self.boundary;
         let materials = &self.materials;
         let (coef_x, coef_y, coef_z) = (params.coef_x, params.coef_y, params.coef_z);
         let filter_k = params.filter_k;
@@ -1011,7 +1009,8 @@ impl CpuAcoustic3dSim {
                     let x = (j % n as usize) as i32;
                     let y = (j / n as usize) as i32;
                     let i = clamp_idx3(x, y, z, n);
-                    if voxels[i] > 0 {
+                    let bbyte = boundary[i];
+                    if bbyte == crate::acoustic::BOUNDARY_WALL {
                         *out = 0.0;
                         continue;
                     }
@@ -1044,10 +1043,9 @@ impl CpuAcoustic3dSim {
                         let r2 = (params.osc_radius * params.osc_radius).max(1.0);
                         v += params.osc_value * (-(dx * dx + dy * dy + dz * dz) / r2).exp();
                     }
-                    let bm = boundary_mat[i];
-                    if bm != 0xFF {
+                    if let Some(mat_id) = crate::acoustic::boundary_byte_material(bbyte) {
                         let (alpha_low, alpha_high) = materials
-                            .get(bm as usize)
+                            .get(mat_id)
                             .copied()
                             .unwrap_or((0.0, 0.0));
                         v = crate::acoustic::boundary_filter_step(
@@ -1252,6 +1250,65 @@ mod tests {
         }
         assert!(sim.all_finite(), "vorticity confinement must stay finite");
         assert!(sim.total_dye() > 0.0);
+    }
+
+    fn emitter_params(w: u32, h: u32, e: crate::fluid::Emitter) -> FluidParams {
+        let mut p = FluidParams::default();
+        p.width = w;
+        p.height = h;
+        p.set_emitters(&[e]);
+        p
+    }
+
+    #[test]
+    fn emitter_jet_carries_dye_east() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuFluidSim::new(w, h);
+        let mut e = crate::fluid::Emitter::new(16.0, 32.0, [1.0, 0.0, 0.0]);
+        e.angle_deg = 0.0; // east
+        e.speed = 120.0;
+        e.radius = 5.0;
+        let mut p = emitter_params(w, h, e);
+        for step in 0..30 {
+            p.emitter_sim_time = step as f32 * p.dt;
+            sim.step(&p, 20);
+        }
+        assert!(sim.total_dye() > 0.0, "emitter must inject dye");
+        assert!(sim.all_finite());
+        let cx = sim.dye_centroid_x();
+        assert!(
+            cx > 18.0,
+            "dye centroid x ({cx}) must move east of the emitter at x=16"
+        );
+    }
+
+    #[test]
+    fn emitter_pulse_duty_zero_injects_nothing() {
+        let (w, h) = (64u32, 64u32);
+        let mut sim = CpuFluidSim::new(w, h);
+        let mut e = crate::fluid::Emitter::new(16.0, 32.0, [1.0, 0.0, 0.0]);
+        e.pulse = true;
+        e.period_s = 0.5;
+        e.duty = 0.0;
+        let mut p = emitter_params(w, h, e);
+        for step in 0..30 {
+            p.emitter_sim_time = step as f32 * p.dt;
+            sim.step(&p, 20);
+        }
+        assert_eq!(sim.total_dye(), 0.0, "duty 0 must never inject");
+        assert!(sim.all_finite());
+
+        // Duty 0.5 with a short period injects during active windows.
+        let mut sim2 = CpuFluidSim::new(w, h);
+        e.duty = 0.5;
+        e.period_s = 0.1;
+        let mut p2 = emitter_params(w, h, e);
+        for step in 0..30 {
+            p2.emitter_sim_time = step as f32 * p2.dt;
+            sim2.step(&p2, 20);
+        }
+        assert!(sim2.total_dye() > 0.0, "pulsed emitter must inject in active windows");
+        assert!(sim2.all_finite());
     }
 
     #[test]
@@ -1516,5 +1573,75 @@ mod tests {
         let mut rgba = Vec::new();
         sim.render_slice_rgba(crate::acoustic::SlicePlane::Xz, 2, &mut rgba);
         assert_eq!(rgba.len(), (n * n * 4) as usize);
+    }
+
+    #[test]
+    fn boundary_rebuild_after_voxel_edit_updates_neighbour() {
+        // v0.7: the precomputed boundary bytes must reflect a voxel
+        // edit — the edited cell becomes a wall and its neighbours
+        // gain that wall's material.
+        let n = 16u32;
+        let mut sim = CpuAcoustic3dSim::new(n);
+        let centre = crate::acoustic::voxel_index(n, 8, 8, 8);
+        let neighbour = crate::acoustic::voxel_index(n, 9, 8, 8);
+        let far = crate::acoustic::voxel_index(n, 3, 3, 3);
+        assert_eq!(sim.boundary_bytes()[centre], crate::acoustic::BOUNDARY_INTERIOR);
+        assert_eq!(sim.boundary_bytes()[neighbour], crate::acoustic::BOUNDARY_INTERIOR);
+        assert_eq!(sim.boundary_bytes()[far], crate::acoustic::BOUNDARY_INTERIOR);
+
+        // Paint one wall voxel with material 4 (carpet) -> byte 5.
+        let mut voxels = vec![0u8; (n * n * n) as usize];
+        voxels[centre] = 5;
+        sim.set_voxels(&voxels);
+        assert_eq!(sim.boundary_bytes()[centre], crate::acoustic::BOUNDARY_WALL);
+        assert_eq!(
+            sim.boundary_bytes()[neighbour],
+            crate::acoustic::boundary_byte_for_material(4),
+            "neighbour must pick up the edited wall's material"
+        );
+        assert_eq!(
+            crate::acoustic::boundary_byte_material(sim.boundary_bytes()[neighbour]),
+            Some(4)
+        );
+        // A far interior voxel is untouched; an outer-face voxel
+        // carries the face material (default face material 0).
+        assert_eq!(sim.boundary_bytes()[far], crate::acoustic::BOUNDARY_INTERIOR);
+        let face = crate::acoustic::voxel_index(n, 0, 8, 8);
+        assert_eq!(
+            sim.boundary_bytes()[face],
+            crate::acoustic::boundary_byte_for_material(0)
+        );
+
+        // Changing the face materials rebuilds the face bytes too.
+        let table: Vec<(f32, f32)> = crate::acoustic::material_presets()
+            .iter()
+            .map(|m| (m.alpha_low(), m.alpha_high()))
+            .collect();
+        sim.set_materials(table, [6, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            sim.boundary_bytes()[face],
+            crate::acoustic::boundary_byte_for_material(6)
+        );
+    }
+
+    #[test]
+    fn boundary_bytes_2d_classification() {
+        let (w, h) = (8u32, 8u32);
+        let mut obstacles = vec![0.0f32; (w * h) as usize];
+        let mut map = vec![0u8; (w * h) as usize];
+        obstacles[(4 * w + 4) as usize] = 1.0;
+        map[(4 * w + 4) as usize] = 5; // absorber panel
+        let bytes = crate::acoustic::boundary_bytes_2d(&obstacles, &map, 3, w, h);
+        assert_eq!(bytes[(4 * w + 4) as usize], crate::acoustic::BOUNDARY_WALL);
+        assert_eq!(
+            bytes[(4 * w + 5) as usize],
+            crate::acoustic::boundary_byte_for_material(5)
+        );
+        assert_eq!(bytes[(2 * w + 2) as usize], crate::acoustic::BOUNDARY_INTERIOR);
+        assert_eq!(
+            bytes[0],
+            crate::acoustic::boundary_byte_for_material(3),
+            "outer edge uses the outer material"
+        );
     }
 }

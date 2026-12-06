@@ -111,12 +111,24 @@ pub fn dispatch<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::Comput
     pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
 }
 
-/// 3D dispatch for @workgroup_size(4, 4, 4) kernels (3D acoustics).
-pub fn dispatch_3d<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, n: u32) {
+/// 2D dispatch for kernels with a custom @workgroup_size(wg_x, wg_y)
+/// (the tiled acoustic stencil uses 16x16 since v0.7).
+pub fn dispatch_wg<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, w: u32, h: u32, wg_x: u32, wg_y: u32) {
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bg, &[]);
-    let g = n.div_ceil(4).max(1);
-    pass.dispatch_workgroups(g, g, g);
+    pass.dispatch_workgroups(w.div_ceil(wg_x).max(1), h.div_ceil(wg_y).max(1), 1);
+}
+
+/// 3D dispatch for @workgroup_size(wg.0, wg.1, wg.2) kernels
+/// (the tiled 3D acoustic stencil uses 8x8x4 since v0.7).
+pub fn dispatch_3d<'a>(pass: &mut wgpu::ComputePass<'a>, pipeline: &'a wgpu::ComputePipeline, bg: &'a wgpu::BindGroup, n: u32, wg: (u32, u32, u32)) {
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[]);
+    pass.dispatch_workgroups(
+        n.div_ceil(wg.0).max(1),
+        n.div_ceil(wg.1).max(1),
+        n.div_ceil(wg.2).max(1),
+    );
 }
 
 /// 1D dispatch for per-particle kernels (@workgroup_size(256)).
