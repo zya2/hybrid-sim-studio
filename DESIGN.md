@@ -465,18 +465,35 @@ Hiragino Sans GB）を `system_jp` という名前で Proportional / Monospace
 - **デバイス取得のリトライ**: 候補は HighPerformance の request_adapter
   結果 →（無ければ）ソフトウェア fallback → 列挙した全アダプタの順。
   `request_device` が失敗したらログに残して次の候補を試し、全滅時のみ終了。
-  要求 limits は `Limits::downlevel_defaults().using_resolution(adapter.limits())`
-  に下げた（従来は `Limits::default()`）。
+- **要求 limits の方針（v0.7.1 修正）**: 土台は
+  `Limits::downlevel_defaults().using_resolution(adapter.limits())` とし、
+  シェーダとバッファが実際に必要とする上限だけを、アダプタが報告する
+  上限でクランプして引き上げる。具体的には
+  `max_storage_buffers_per_shader_stage` を 8 本（Acoustic 2D/3D は各7本、
+  downlevel 既定は4本で、これが v0.7.0 まで Acoustic の GPU 生成を
+  validation error にしていた）、storage buffer binding / buffer size を
+  256³ の f32 フィールド 67,108,864 B、workgroup storage を 2,400 B、
+  workgroup invocation を 256、dispatch 次元を 391 まで要求する。
+  アダプタ上限がこれより低い場合は上限値で要求してデバイス作成自体は
+  通し、足りないモジュールだけを CPU フォールバックさせる。起動ログには
+  選択アダプタ名・バックエンドと、実際に許可された storage buffer 上限・
+  binding size を残す。Acoustic WGSL の `var<storage` 本数を数える
+  回帰テストがあり、将来シェーダが要求上限を超えたら実機ではなく
+  テストで落ちる。
 - **サーフェス防御**: capabilities（formats / alpha_modes / present_modes の
   件数と中身）をログに残してから選択。formats が空なら明示メッセージで終了、
   alpha_modes が空なら Opaque で代替。
-- **GPU sim の障害分離と遅延生成**: WaveSim / FluidSim は
-  `Option` 化し、各生成を Validation エラースコープで囲む。失敗した sim は
-  None になり、そのモジュールはフレーム単位で CPU ステップにフォールバック。
-  初期バックエンドが CPU の場合は GPU sim を生成せず、GPU/Auto へ
-  切り替えた時点で遅延生成する（グリッド再構築時も GPU バックエンド時のみ再生成）。
-  エラー文字列は `gpu_error` としてパネルに赤字表示し、CPU モードの
-  利用可能性を併記する。
+- **GPU sim の障害分離と遅延生成**: Wave / Fluid / Acoustic 2D /
+  Acoustic 3D の各 GPU sim は `Option` 化し、各生成を Validation
+  エラースコープで囲む。失敗した sim は None になり、そのモジュールだけが
+  フレーム単位で CPU ステップにフォールバックする。他モジュールが成功して
+  いれば全体のバックエンドは GPU のままにし、パネル上部には選択中
+  モジュールの実効バックエンドを表示する。初期バックエンドが CPU の場合は
+  GPU sim を生成せず、GPU/Auto へ切り替えた時点で遅延生成する
+  （グリッド再構築時は明示的 CPU 選択でない限り再試行し、サイズ依存の
+  失敗から回復できるようにする）。エラーはモジュール別の短い文字列
+  （例:「Acoustic 2DはCPUで実行（GPU初期化失敗: storage buffer上限不足）」）
+  としてパネルに赤字表示し、完全な wgpu エラーはログに残す。
 
 ## ロードマップ
 
