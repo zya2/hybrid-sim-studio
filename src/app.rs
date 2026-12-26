@@ -23,6 +23,11 @@ use crate::fluid::{Emitter, FluidParams, FluidSim, MAX_EMITTERS};
 use crate::project::{
     encode_material_map, encode_obstacles, encode_voxels, MaterialState, ProjectFile,
 };
+use crate::view3d::{
+    apply_box, apply_layout_preset, cell_centre_m, material_color, metres_to_cell, plane_quad,
+    pressure_planes, surface_voxels, Camera, LayoutPreset, Projector, SurfaceVoxel, Vec3,
+    MAX_DRAWN_BOXES, ROOM_PRESETS,
+};
 use crate::wave::{WaveParams, WaveSim};
 
 pub const PANEL_WIDTH_POINTS: f32 = 280.0;
@@ -142,6 +147,18 @@ enum WallTool {
     Line,
     /// Rectangle outline: committed on mouse release.
     Rect,
+    /// 3D only (v0.8): drag a rectangle on the slice, fill the box
+    /// over the chosen depth range on release.
+    BoxPlace,
+    /// 3D only (v0.8): same, but clears the box.
+    BoxErase,
+}
+
+/// Draggable acoustic marker (v0.8): the source or listener i.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkerId {
+    Source,
+    Listener(usize),
 }
 
 /// Side-panel tabs (v0.5 UI reorganisation). Switching tabs only
@@ -304,6 +321,55 @@ struct App {
     /// Slice currently shown in the display texture (3D); used to
     /// refresh the view on slice changes while paused.
     slice_drawn: Option<(SlicePlane, u32)>,
+    // 3D view + intuitive editing (v0.8). Camera/view toggles are
+    // app state only; the project format is unchanged.
+    /// True = 3Dビュー, false = スライス表示 (3D acoustic only).
+    view3d_mode: bool,
+    camera3d: Camera,
+    show_walls3d: bool,
+    show_pressure3d: bool,
+    show_links3d: bool,
+    /// Cached surface voxels for box drawing (rebuilt when the
+    /// voxel map changes) and whether stride sampling kicked in.
+    surface_cache: Vec<SurfaceVoxel>,
+    surface_capped: bool,
+    surface_cache_grid: u32,
+    /// Box tool depth range along the slice out-of-plane axis (m).
+    box_depth_start_m: f32,
+    box_depth_end_m: f32,
+    box_full_depth: bool,
+    /// Marker currently being dragged (slice or 3D view).
+    drag_marker: Option<MarkerId>,
+    /// Marker position when the drag started (listener move =>
+    /// recording reset on release if it changed).
+    drag_marker_start: Option<(u32, u32, u32)>,
+    /// Accumulated fractional out-of-plane shift during a
+    /// Shift+drag in the slice view.
+    drag_shift_accum: f32,
+    /// Raw input state beyond left button (v0.8 camera/drag).
+    mouse_right_down: bool,
+    mouse_mid_down: bool,
+    shift_down: bool,
+    /// Wheel delta accumulated since the last frame (lines).
+    wheel_delta: f32,
+    /// Previous mouse position in egui points (drag deltas).
+    prev_mouse_pt: Option<(f32, f32)>,
+    /// Pressure-plane egui textures (XY/XZ/YZ through the source).
+    pressure_textures: [Option<egui::TextureHandle>; 3],
+    /// GPU pressure-plane readback staging (padded rows).
+    pressure_staging: Option<[wgpu::Buffer; 3]>,
+    pressure_staging_grid: u32,
+    /// In-flight pressure readback: receiver + grid it belongs to.
+    /// Messages are (plane index, map succeeded).
+    pressure_pending: Option<(Receiver<(usize, bool)>, u32)>,
+    /// A pressure copy was encoded this frame; map after submit.
+    pressure_copy_encoded: bool,
+    /// Map results received so far for the pending readback.
+    pressure_map_results: Vec<(usize, bool)>,
+    /// Left-drag orbit / right-or-middle-drag pan in progress
+    /// (started inside the 3D view).
+    camera_dragging: bool,
+    pan_dragging: bool,
     /// Per-listener CPU recording (GPU mode records on-device).
     acoustic_histories: Vec<HistoryBuffer>,
     acoustic_steps: u64,
@@ -848,6 +914,33 @@ impl App {
             listeners3d: vec![(grid3d / 2, grid3d / 2, grid3d / 2)],
             place_coord: grid3d / 2,
             slice_drawn: None,
+            view3d_mode: true,
+            camera3d: Camera::default(),
+            show_walls3d: true,
+            show_pressure3d: true,
+            show_links3d: true,
+            surface_cache: Vec::new(),
+            surface_capped: false,
+            surface_cache_grid: 0,
+            box_depth_start_m: 0.0,
+            box_depth_end_m: 5.0,
+            box_full_depth: true,
+            drag_marker: None,
+            drag_marker_start: None,
+            drag_shift_accum: 0.0,
+            mouse_right_down: false,
+            mouse_mid_down: false,
+            shift_down: false,
+            wheel_delta: 0.0,
+            prev_mouse_pt: None,
+            pressure_textures: [None, None, None],
+            pressure_staging: None,
+            pressure_staging_grid: 0,
+            pressure_pending: None,
+            pressure_copy_encoded: false,
+            pressure_map_results: Vec::new(),
+            camera_dragging: false,
+            pan_dragging: false,
             acoustic_histories: vec![HistoryBuffer::new(HISTORY_CAP)],
             acoustic_steps: 0,
             acoustic_sim_time: 0.0,
@@ -2148,6 +2241,938 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 3D view + intuitive editing (v0.8)
+    // ------------------------------------------------------------------
+
+    /// Room dimensions (width x, depth y, height z) in metres.
+    fn room_dims(&self) -> Vec3 {
+        [self.room_width_m, self.room_depth_m, self.room_height_m]
+    }
+
+    fn in_acoustic_3d(&self) -> bool {
+        self.module == Module::Acoustic && self.acoustic_3d
+    }
+
+    /// Central sim-view rectangle in egui points: (min, size).
+    fn central_rect_pt(&self, window: &winit::window::Window) -> ([f32; 2], [f32; 2]) {
+        let scale = window.scale_factor() as f32;
+        let win_w = self.config.width as f32 / scale;
+        let win_h = self.config.height as f32 / scale;
+        (
+            [PANEL_WIDTH_POINTS, 0.0],
+            [(win_w - PANEL_WIDTH_POINTS).max(1.0), win_h.max(1.0)],
+        )
+    }
+
+    /// Mouse position in egui points.
+    fn mouse_pt(&self, window: &winit::window::Window) -> (f32, f32) {
+        let scale = window.scale_factor() as f32;
+        (
+            self.mouse_pos.0 as f32 / scale,
+            self.mouse_pos.1 as f32 / scale,
+        )
+    }
+
+    fn projector(&self, window: &winit::window::Window) -> Projector {
+        let (min, size) = self.central_rect_pt(window);
+        Projector::new(self.camera3d, self.room_dims(), min, size)
+    }
+
+    /// Marker position in fractional cell coordinates.
+    fn marker_cell(&self, id: MarkerId) -> (f32, f32, f32) {
+        match id {
+            MarkerId::Source => self.source3d,
+            MarkerId::Listener(i) => self
+                .listeners3d
+                .get(i)
+                .map(|&(x, y, z)| (x as f32, y as f32, z as f32))
+                .unwrap_or((0.0, 0.0, 0.0)),
+        }
+    }
+
+    /// Move a marker to fractional cell coordinates (clamped).
+    /// Listeners round to whole cells and re-sync the recording
+    /// bookkeeping; the recording reset itself happens on drag
+    /// release (see finish_marker_drag).
+    fn set_marker_cell(&mut self, id: MarkerId, cell: (f32, f32, f32)) {
+        let max = self.grid3d as f32 - 1.0;
+        let cell = (
+            cell.0.clamp(0.0, max),
+            cell.1.clamp(0.0, max),
+            cell.2.clamp(0.0, max),
+        );
+        match id {
+            MarkerId::Source => self.source3d = cell,
+            MarkerId::Listener(i) => {
+                if let Some(l) = self.listeners3d.get_mut(i) {
+                    *l = (
+                        cell.0.round() as u32,
+                        cell.1.round() as u32,
+                        cell.2.round() as u32,
+                    );
+                }
+                self.sync_listeners();
+            }
+        }
+        let m = cell_centre_m(cell, self.room_dims(), self.grid3d);
+        let label = match id {
+            MarkerId::Source => "S".to_string(),
+            MarkerId::Listener(i) => format!("L{}", i + 1),
+        };
+        self.status_msg = format!(
+            "{label}: x {:.2} m / y {:.2} m / z {:.2} m",
+            m[0], m[1], m[2]
+        );
+    }
+
+    fn marker_ids(&self) -> Vec<MarkerId> {
+        let mut ids = vec![MarkerId::Source];
+        for i in 0..self.listeners3d.len() {
+            ids.push(MarkerId::Listener(i));
+        }
+        ids
+    }
+
+    /// Screen position (points) of a marker in the slice view, or
+    /// None when it is more than 2 cells from the slice plane
+    /// (matching where markers are drawn).
+    fn slice_marker_pt(
+        &self,
+        window: &winit::window::Window,
+        id: MarkerId,
+    ) -> Option<(f32, f32)> {
+        let cell = self.marker_cell(id);
+        let (u, v, w) = self.slice_plane.from_xyz(
+            cell.0.round() as u32,
+            cell.1.round() as u32,
+            cell.2.round() as u32,
+        );
+        if (w as i32 - self.slice_index as i32).abs() > 2 {
+            return None;
+        }
+        let (min, size) = self.central_rect_pt(window);
+        let dn = self.grid3d as f32;
+        Some((
+            min[0] + (u as f32 + 0.5) / dn * size[0],
+            min[1] + (v as f32 + 0.5) / dn * size[1],
+        ))
+    }
+
+    /// Marker within grab range (14 pt) of the mouse, slice view.
+    fn hit_marker_slice(&self, window: &winit::window::Window) -> Option<MarkerId> {
+        let (mx, my) = self.mouse_pt(window);
+        self.marker_ids().into_iter().find(|&id| {
+            self.slice_marker_pt(window, id)
+                .map(|(x, y)| (x - mx).hypot(y - my) <= 14.0)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Marker within grab range (14 pt) of the mouse, 3D view.
+    /// Nearest marker wins when several overlap.
+    fn hit_marker_3d(&self, window: &winit::window::Window) -> Option<MarkerId> {
+        let (mx, my) = self.mouse_pt(window);
+        let proj = self.projector(window);
+        let mut best: Option<(MarkerId, f32)> = None;
+        for id in self.marker_ids() {
+            let m = cell_centre_m(self.marker_cell(id), self.room_dims(), self.grid3d);
+            let (s, _) = proj.project(m);
+            let d = (s[0] - mx).hypot(s[1] - my);
+            if d <= 14.0 && best.map(|(_, bd)| d < bd).unwrap_or(true) {
+                best = Some((id, d));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    fn begin_marker_drag(&mut self, id: MarkerId) {
+        self.drag_marker = Some(id);
+        let cell = self.marker_cell(id);
+        self.drag_marker_start = Some((
+            cell.0.round() as u32,
+            cell.1.round() as u32,
+            cell.2.round() as u32,
+        ));
+        self.drag_shift_accum = 0.0;
+    }
+
+    /// End a marker drag. Moving a listener invalidates the
+    /// recording, so the run resets (same semantics as adding or
+    /// removing a listener).
+    fn finish_marker_drag(&mut self) {
+        if let Some(MarkerId::Listener(i)) = self.drag_marker {
+            let cell = self.marker_cell(MarkerId::Listener(i));
+            let now = (
+                cell.0.round() as u32,
+                cell.1.round() as u32,
+                cell.2.round() as u32,
+            );
+            if self.drag_marker_start != Some(now) {
+                self.sync_listeners();
+                self.reset_requested = true;
+                self.status_msg =
+                    format!("リスナー {} を移動しました（記録はリセットされます）", i + 1);
+            }
+        }
+        self.drag_marker = None;
+        self.drag_marker_start = None;
+        self.drag_shift_accum = 0.0;
+    }
+
+    /// Out-of-plane cell range for the box tool, from the depth
+    /// sliders (metres along the slice out-of-plane axis).
+    fn box_depth_cells(&self) -> (i32, i32) {
+        let n = self.grid3d as i32;
+        if self.box_full_depth {
+            return (0, n - 1);
+        }
+        let dims = self.room_dims();
+        let axis_len = match self.slice_plane {
+            SlicePlane::Xy => dims[2],
+            SlicePlane::Xz => dims[1],
+            SlicePlane::Yz => dims[0],
+        }
+        .max(0.1);
+        let to_cell = |m: f32| (m / axis_len * n as f32).floor() as i32;
+        let a = to_cell(self.box_depth_start_m).clamp(0, n - 1);
+        let b = (to_cell(self.box_depth_end_m)).clamp(0, n - 1);
+        (a.min(b), a.max(b))
+    }
+
+    /// Commit a box-tool drag: slice rectangle (u, v) corners plus
+    /// the depth range, filled with the selected material or cleared.
+    fn commit_box(&mut self, a: (f32, f32), b: (f32, f32), place: bool) {
+        let n = self.grid3d as i32;
+        let clamp_uv = |v: f32| (v.round() as i32).clamp(0, n - 1);
+        let (u0, u1) = (clamp_uv(a.0.min(b.0)), clamp_uv(a.0.max(b.0)));
+        let (v0, v1) = (clamp_uv(a.1.min(b.1)), clamp_uv(a.1.max(b.1)));
+        let (w0, w1) = self.box_depth_cells();
+        let c0 = self
+            .slice_plane
+            .to_xyz(u0 as u32, v0 as u32, w0 as u32);
+        let c1 = self
+            .slice_plane
+            .to_xyz(u1 as u32, v1 as u32, w1 as u32);
+        let byte = if place {
+            self.selected_material as u8 + 1
+        } else {
+            0
+        };
+        let changed = apply_box(
+            &mut self.voxels,
+            self.grid3d,
+            (c0.0 as i32, c0.1 as i32, c0.2 as i32),
+            (c1.0 as i32, c1.1 as i32, c1.2 as i32),
+            byte,
+        );
+        self.voxels_dirty = true;
+        self.status_msg = if place {
+            format!("箱を置きました（{changed} ボクセル）")
+        } else {
+            format!("箱を消しました（{changed} ボクセル）")
+        };
+    }
+
+    /// Central-view input for 3D acoustics (v0.8): camera orbit /
+    /// zoom / pan, marker dragging, box tool. Returns true when the
+    /// input was consumed and the legacy brush handling must skip
+    /// this frame.
+    fn handle_central_input(
+        &mut self,
+        window: &winit::window::Window,
+        grid_pos: Option<(f32, f32)>,
+    ) -> bool {
+        if !self.in_acoustic_3d() {
+            self.wheel_delta = 0.0;
+            self.prev_mouse_pt = Some(self.mouse_pt(window));
+            return false;
+        }
+        let mouse = self.mouse_pt(window);
+        let (rect_min, rect_size) = self.central_rect_pt(window);
+        let in_central = mouse.0 >= rect_min[0]
+            && mouse.0 < rect_min[0] + rect_size[0]
+            && mouse.1 >= rect_min[1]
+            && mouse.1 < rect_min[1] + rect_size[1];
+        let delta = self
+            .prev_mouse_pt
+            .map(|p| (mouse.0 - p.0, mouse.1 - p.1))
+            .unwrap_or((0.0, 0.0));
+        let click_edge = self.mouse_down && !self.prev_mouse_down;
+        let release_edge = !self.mouse_down && self.prev_mouse_down;
+        let mut consumed = false;
+
+        if self.view3d_mode {
+            // Wheel zoom over the 3D view.
+            if in_central && self.wheel_delta != 0.0 {
+                self.camera3d.zoom_by((self.wheel_delta * 0.12).exp());
+                consumed = true;
+            }
+            if click_edge && in_central {
+                if let Some(id) = self.hit_marker_3d(window) {
+                    self.begin_marker_drag(id);
+                    consumed = true;
+                } else if self.brush == Brush::Probe {
+                    self.status_msg =
+                        "リスナー追加はスライス表示でクリックしてください".to_string();
+                    consumed = true;
+                    self.camera_dragging = true;
+                } else {
+                    // Empty space: orbit. An Inject click fires
+                    // the pulse at the current source position
+                    // (legacy slice placement must not teleport
+                    // the source while orbiting).
+                    self.camera_dragging = true;
+                    if self.brush == Brush::Inject
+                        && self.acoustic_source == AcousticSource::Pulse
+                    {
+                        self.pulse_pending = true;
+                    }
+                    consumed = true;
+                }
+            }
+            if (self.mouse_right_down || self.mouse_mid_down) && in_central {
+                self.pan_dragging = true;
+            }
+            if self.pan_dragging {
+                if self.mouse_right_down || self.mouse_mid_down {
+                    self.camera3d.pan[0] += delta.0;
+                    self.camera3d.pan[1] += delta.1;
+                    consumed = true;
+                } else {
+                    self.pan_dragging = false;
+                }
+            }
+            if self.drag_marker.is_some() && self.mouse_down {
+                consumed = true;
+                if let Some(id) = self.drag_marker {
+                    let proj = self.projector(window);
+                    let cell = self.marker_cell(id);
+                    let m = cell_centre_m(cell, self.room_dims(), self.grid3d);
+                    let hit = if self.shift_down {
+                        // Vertical movement: plane through the
+                        // marker facing the camera.
+                        let fwd = self.camera3d.forward();
+                        proj.unproject_to_plane([mouse.0, mouse.1], m, [fwd[0], fwd[1], 0.0])
+                    } else {
+                        // Horizontal movement at the marker height.
+                        proj.unproject_to_plane([mouse.0, mouse.1], m, [0.0, 0.0, 1.0])
+                    };
+                    if let Some(hit) = hit {
+                        let mut new_cell =
+                            metres_to_cell(hit, self.room_dims(), self.grid3d);
+                        if self.shift_down {
+                            new_cell.0 = cell.0;
+                            new_cell.1 = cell.1;
+                        } else {
+                            new_cell.2 = cell.2;
+                        }
+                        self.set_marker_cell(id, new_cell);
+                    }
+                }
+            } else if self.camera_dragging && self.mouse_down {
+                self.camera3d.orbit(delta.0, delta.1);
+                consumed = true;
+            }
+            if release_edge {
+                if self.drag_marker.is_some() {
+                    self.finish_marker_drag();
+                    consumed = true;
+                }
+                self.camera_dragging = false;
+            }
+        } else {
+            // ---- Slice view ----
+            let box_tool = match self.wall_tool {
+                WallTool::BoxPlace => Some(true),
+                WallTool::BoxErase => Some(false),
+                _ => None,
+            };
+            if let Some(place) = box_tool {
+                if click_edge && in_central {
+                    self.drag_start = grid_pos;
+                    self.drag_last = grid_pos;
+                    consumed = true;
+                }
+                if self.mouse_down && self.drag_start.is_some() {
+                    if grid_pos.is_some() {
+                        self.drag_last = grid_pos;
+                    }
+                    consumed = true;
+                }
+                if release_edge && self.drag_start.is_some() {
+                    if let (Some(a), Some(b)) = (self.drag_start, self.drag_last) {
+                        self.commit_box(a, b, place);
+                    }
+                    self.drag_start = None;
+                    self.drag_last = None;
+                    consumed = true;
+                }
+            } else {
+                // Wheel over a marker: move it out-of-plane.
+                if in_central && self.wheel_delta != 0.0 && !self.mouse_down {
+                    if let Some(id) = self.hit_marker_slice(window) {
+                        let step = (self.grid3d as f32 / 64.0).max(1.0);
+                        let cell = self.marker_cell(id);
+                        let (u, v, w) = self.slice_plane.from_xyz(
+                            cell.0.round() as u32,
+                            cell.1.round() as u32,
+                            cell.2.round() as u32,
+                        );
+                        let w_new = (w as f32 + self.wheel_delta * step)
+                            .clamp(0.0, self.grid3d as f32 - 1.0);
+                        let (x, y, z) = self.slice_plane.to_xyz(u, v, w_new.round() as u32);
+                        self.begin_marker_drag(id);
+                        self.set_marker_cell(id, (x as f32, y as f32, z as f32));
+                        self.finish_marker_drag();
+                        consumed = true;
+                    }
+                }
+                if click_edge && in_central {
+                    if let Some(id) = self.hit_marker_slice(window) {
+                        self.begin_marker_drag(id);
+                        consumed = true;
+                    }
+                }
+                if self.drag_marker.is_some() && self.mouse_down {
+                    consumed = true;
+                    if let Some(id) = self.drag_marker {
+                        let cell = self.marker_cell(id);
+                        let (u, v, w) = self.slice_plane.from_xyz(
+                            cell.0.round() as u32,
+                            cell.1.round() as u32,
+                            cell.2.round() as u32,
+                        );
+                        if self.shift_down {
+                            // Shift+drag: vertical mouse movement
+                            // moves the out-of-plane coordinate.
+                            let cells_per_pt = self.grid3d as f32 / rect_size[1].max(1.0);
+                            self.drag_shift_accum += -delta.1 * cells_per_pt;
+                            let w_new = (w as f32 + self.drag_shift_accum)
+                                .clamp(0.0, self.grid3d as f32 - 1.0);
+                            let (x, y, z) =
+                                self.slice_plane.to_xyz(u, v, w_new.round() as u32);
+                            self.set_marker_cell(id, (x as f32, y as f32, z as f32));
+                        } else if let Some((gu, gv)) = grid_pos {
+                            self.drag_shift_accum = 0.0;
+                            let max = self.grid3d as f32 - 1.0;
+                            let (x, y, z) = self.slice_plane.to_xyz(
+                                gu.clamp(0.0, max).round() as u32,
+                                gv.clamp(0.0, max).round() as u32,
+                                w,
+                            );
+                            self.set_marker_cell(id, (x as f32, y as f32, z as f32));
+                        }
+                    }
+                }
+                if release_edge && self.drag_marker.is_some() {
+                    self.finish_marker_drag();
+                    consumed = true;
+                }
+            }
+        }
+
+        self.wheel_delta = 0.0;
+        self.prev_mouse_pt = Some(mouse);
+        consumed
+    }
+
+    /// Rebuild the surface-voxel cache when the voxel map changed.
+    fn refresh_surface_cache(&mut self) {
+        if self.voxels_dirty || self.surface_cache_grid != self.grid3d {
+            let (surface, capped) =
+                surface_voxels(&self.voxels, self.grid3d, MAX_DRAWN_BOXES);
+            self.surface_cache = surface;
+            self.surface_capped = capped;
+            self.surface_cache_grid = self.grid3d;
+        }
+    }
+
+    /// Padded row stride for pressure-plane readback (wgpu requires
+    /// bytes_per_row to be a multiple of 256).
+    fn pressure_padded_row(n: u32) -> u32 {
+        ((n * 4 + 255) / 256) * 256
+    }
+
+    fn ensure_pressure_staging(&mut self) {
+        if self.pressure_staging.is_some() && self.pressure_staging_grid == self.grid3d {
+            return;
+        }
+        // Grid changed: any in-flight readback belongs to the old
+        // buffers and is dropped.
+        self.pressure_pending = None;
+        self.pressure_map_results.clear();
+        let n = self.grid3d;
+        let size = (Self::pressure_padded_row(n) * n) as u64;
+        self.pressure_staging = Some([0, 1, 2].map(|i| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("pressure plane staging {i}")),
+                size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        }));
+        self.pressure_staging_grid = n;
+    }
+
+    /// Collect a finished GPU pressure-plane readback into egui
+    /// textures (async; 1-2 frames of latency is fine for display).
+    fn poll_pressure_readback(&mut self) {
+        let Some((rx, grid)) = &self.pressure_pending else {
+            return;
+        };
+        while let Ok(result) = rx.try_recv() {
+            self.pressure_map_results.push(result);
+        }
+        if self.pressure_map_results.len() < 3 {
+            return;
+        }
+        let grid = *grid;
+        let results = std::mem::take(&mut self.pressure_map_results);
+        self.pressure_pending = None;
+        if grid != self.grid3d {
+            // Stale readback for a previous grid: unmap whatever
+            // mapped successfully and drop the data.
+            if let Some(staging) = &self.pressure_staging {
+                for (plane, ok) in results {
+                    if ok {
+                        staging[plane].unmap();
+                    }
+                }
+            }
+            return;
+        }
+        if results.iter().any(|&(_, ok)| !ok) {
+            // A map failed: unmap the rest and skip this frame's
+            // textures rather than reading unmapped memory.
+            if let Some(staging) = &self.pressure_staging {
+                for (plane, ok) in results {
+                    if ok {
+                        staging[plane].unmap();
+                    }
+                }
+            }
+            return;
+        }
+        let n = grid as usize;
+        let padded = Self::pressure_padded_row(grid) as usize;
+        let mut planes_rgba: Vec<Vec<u8>> = Vec::new();
+        {
+            let Some(staging) = &self.pressure_staging else {
+                return;
+            };
+            for plane in 0..3 {
+                let rgba = {
+                    let data = staging[plane].slice(..).get_mapped_range();
+                    let mut rgba = vec![0u8; n * n * 4];
+                    for row in 0..n {
+                        let src = &data[row * padded..row * padded + n * 4];
+                        rgba[row * n * 4..(row + 1) * n * 4].copy_from_slice(src);
+                    }
+                    rgba
+                };
+                staging[plane].unmap();
+                planes_rgba.push(rgba);
+            }
+        }
+        for (plane, rgba) in planes_rgba.iter().enumerate() {
+            self.set_pressure_texture(plane, grid, rgba);
+        }
+    }
+
+    fn set_pressure_texture(&mut self, plane: usize, n: u32, rgba: &[u8]) {
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([n as usize, n as usize], rgba);
+        match &mut self.pressure_textures[plane] {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.pressure_textures[plane] = Some(self.egui_ctx.load_texture(
+                    format!("pressure_plane_{plane}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    /// CPU-backend pressure planes: extract directly from the CPU
+    /// field each frame (3 x n^2 cells, cheap next to the solver).
+    fn update_pressure_textures_cpu(&mut self) {
+        let source = (
+            self.source3d.0.round() as u32,
+            self.source3d.1.round() as u32,
+            self.source3d.2.round() as u32,
+        );
+        let mut rgba = Vec::new();
+        for (plane, (slice_plane, index)) in pressure_planes(source).into_iter().enumerate() {
+            self.cpu_acoustic3d
+                .render_pressure_plane_rgba(slice_plane, index, &mut rgba);
+            self.set_pressure_texture(plane, self.grid3d, &rgba);
+        }
+    }
+
+    /// Draw the 3D room view into the central rectangle with the
+    /// egui painter (software projection, painter's algorithm).
+    /// Identical on GPU/CPU backends; no extra wgpu pipeline.
+    fn draw_3d_view(
+        &mut self,
+        painter: &egui::Painter,
+        rect_min: [f32; 2],
+        rect_size: [f32; 2],
+    ) {
+        let dims = self.room_dims();
+        let n = self.grid3d;
+        let proj = Projector::new(self.camera3d, dims, rect_min, rect_size);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(rect_min[0], rect_min[1]),
+            egui::vec2(rect_size[0], rect_size[1]),
+        );
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(20, 21, 26));
+        let to_pos = |p: Vec3| -> (egui::Pos2, f32) {
+            let (s, d) = proj.project(p);
+            (egui::pos2(s[0], s[1]), d)
+        };
+
+        // Floor grid (1 m spacing).
+        let grid_col = egui::Color32::from_rgba_unmultiplied(120, 130, 150, 70);
+        let mut gx = 0.0;
+        while gx <= dims[0] + 0.001 {
+            let (a, _) = to_pos([gx, 0.0, 0.0]);
+            let (b, _) = to_pos([gx, dims[1], 0.0]);
+            painter.line_segment([a, b], egui::Stroke::new(1.0_f32, grid_col));
+            gx += 1.0;
+        }
+        let mut gy = 0.0;
+        while gy <= dims[1] + 0.001 {
+            let (a, _) = to_pos([0.0, gy, 0.0]);
+            let (b, _) = to_pos([dims[0], gy, 0.0]);
+            painter.line_segment([a, b], egui::Stroke::new(1.0_f32, grid_col));
+            gy += 1.0;
+        }
+
+        // Pressure planes through the source (textured quads),
+        // far-to-near among themselves.
+        if self.show_pressure3d {
+            let source = (
+                self.source3d.0.round() as u32,
+                self.source3d.1.round() as u32,
+                self.source3d.2.round() as u32,
+            );
+            let mut quads: Vec<(f32, usize, [(Vec3, [f32; 2]); 4])> = Vec::new();
+            for (plane, (slice_plane, index)) in pressure_planes(source).into_iter().enumerate()
+            {
+                if self.pressure_textures[plane].is_none() {
+                    continue;
+                }
+                let quad = plane_quad(slice_plane, index, n, dims);
+                let centre = [
+                    (quad[0].0[0] + quad[2].0[0]) * 0.5,
+                    (quad[0].0[1] + quad[2].0[1]) * 0.5,
+                    (quad[0].0[2] + quad[2].0[2]) * 0.5,
+                ];
+                let (_, depth) = proj.project(centre);
+                quads.push((depth, plane, quad));
+            }
+            quads.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, plane, quad) in quads {
+                let Some(handle) = &self.pressure_textures[plane] else {
+                    continue;
+                };
+                let mut mesh = egui::Mesh::default();
+                mesh.texture_id = handle.id();
+                for (p, uv) in quad {
+                    let (pos, _) = to_pos(p);
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv: egui::pos2(uv[0], uv[1]),
+                        color: egui::Color32::WHITE,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+                // Plane outline.
+                let pts: Vec<egui::Pos2> = quad.iter().map(|(p, _)| to_pos(*p).0).collect();
+                painter.add(egui::Shape::closed_line(
+                    pts,
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(160, 190, 230, 90),
+                    ),
+                ));
+            }
+        }
+
+        // Current slice plane as a translucent quad.
+        {
+            let quad = plane_quad(self.slice_plane, self.slice_index, n, dims);
+            let pts: Vec<egui::Pos2> = quad.iter().map(|(p, _)| to_pos(*p).0).collect();
+            painter.add(egui::Shape::convex_polygon(
+                pts.clone(),
+                egui::Color32::from_rgba_unmultiplied(90, 160, 255, 36),
+                egui::Stroke::new(
+                    1.5_f32,
+                    egui::Color32::from_rgba_unmultiplied(90, 160, 255, 170),
+                ),
+            ));
+        }
+
+        // Obstacle boxes: exposed, camera-facing faces only, depth
+        // sorted into a single mesh.
+        if self.show_walls3d {
+            self.refresh_surface_cache();
+            let fwd = self.camera3d.forward();
+            let cell = [dims[0] / n as f32, dims[1] / n as f32, dims[2] / n as f32];
+            // (normal, shade) per exposed-face bit.
+            let faces: [(Vec3, f32); 6] = [
+                ([-1.0, 0.0, 0.0], 0.72),
+                ([1.0, 0.0, 0.0], 0.85),
+                ([0.0, -1.0, 0.0], 0.62),
+                ([0.0, 1.0, 0.0], 0.78),
+                ([0.0, 0.0, -1.0], 0.5),
+                ([0.0, 0.0, 1.0], 1.0),
+            ];
+            let mut draw_faces: Vec<(f32, [egui::Pos2; 4], egui::Color32)> = Vec::new();
+            for v in &self.surface_cache {
+                let min = [
+                    v.x as f32 * cell[0],
+                    v.y as f32 * cell[1],
+                    v.z as f32 * cell[2],
+                ];
+                let max = [min[0] + cell[0], min[1] + cell[1], min[2] + cell[2]];
+                let base = material_color(v.material);
+                for (bit, (normal, shade)) in faces.iter().enumerate() {
+                    if v.exposed_faces & (1 << bit) == 0 {
+                        continue;
+                    }
+                    // Backface culling: visible when the outward
+                    // normal points toward the viewer.
+                    if normal[0] * fwd[0] + normal[1] * fwd[1] + normal[2] * fwd[2] >= 0.0 {
+                        continue;
+                    }
+                    let corners: [Vec3; 4] = match bit {
+                        0 => [
+                            [min[0], min[1], min[2]],
+                            [min[0], max[1], min[2]],
+                            [min[0], max[1], max[2]],
+                            [min[0], min[1], max[2]],
+                        ],
+                        1 => [
+                            [max[0], min[1], min[2]],
+                            [max[0], max[1], min[2]],
+                            [max[0], max[1], max[2]],
+                            [max[0], min[1], max[2]],
+                        ],
+                        2 => [
+                            [min[0], min[1], min[2]],
+                            [max[0], min[1], min[2]],
+                            [max[0], min[1], max[2]],
+                            [min[0], min[1], max[2]],
+                        ],
+                        3 => [
+                            [min[0], max[1], min[2]],
+                            [max[0], max[1], min[2]],
+                            [max[0], max[1], max[2]],
+                            [min[0], max[1], max[2]],
+                        ],
+                        4 => [
+                            [min[0], min[1], min[2]],
+                            [max[0], min[1], min[2]],
+                            [max[0], max[1], min[2]],
+                            [min[0], max[1], min[2]],
+                        ],
+                        _ => [
+                            [min[0], min[1], max[2]],
+                            [max[0], min[1], max[2]],
+                            [max[0], max[1], max[2]],
+                            [min[0], max[1], max[2]],
+                        ],
+                    };
+                    let centre = [
+                        (corners[0][0] + corners[2][0]) * 0.5,
+                        (corners[0][1] + corners[2][1]) * 0.5,
+                        (corners[0][2] + corners[2][2]) * 0.5,
+                    ];
+                    let (_, depth) = proj.project(centre);
+                    let pts = [
+                        to_pos(corners[0]).0,
+                        to_pos(corners[1]).0,
+                        to_pos(corners[2]).0,
+                        to_pos(corners[3]).0,
+                    ];
+                    let col = egui::Color32::from_rgb(
+                        (base[0] as f32 * shade) as u8,
+                        (base[1] as f32 * shade) as u8,
+                        (base[2] as f32 * shade) as u8,
+                    );
+                    draw_faces.push((depth, pts, col));
+                }
+            }
+            draw_faces
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let mut mesh = egui::Mesh::default();
+            for (_, pts, col) in draw_faces {
+                let base_idx = mesh.vertices.len() as u32;
+                for pos in pts {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos,
+                        uv: egui::Pos2::ZERO,
+                        color: col,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[
+                    base_idx,
+                    base_idx + 1,
+                    base_idx + 2,
+                    base_idx,
+                    base_idx + 2,
+                    base_idx + 3,
+                ]);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            if self.surface_capped {
+                painter.text(
+                    egui::pos2(rect_min[0] + 10.0, rect_min[1] + 10.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("壁表示間引き中（最大 {} 個）", MAX_DRAWN_BOXES),
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(255, 200, 120),
+                );
+            }
+        }
+
+        // Room box edges + dimension labels.
+        let edge_col = egui::Color32::from_rgb(190, 198, 214);
+        let corners: [Vec3; 8] = [
+            [0.0, 0.0, 0.0],
+            [dims[0], 0.0, 0.0],
+            [dims[0], dims[1], 0.0],
+            [0.0, dims[1], 0.0],
+            [0.0, 0.0, dims[2]],
+            [dims[0], 0.0, dims[2]],
+            [dims[0], dims[1], dims[2]],
+            [0.0, dims[1], dims[2]],
+        ];
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, b) in edges {
+            painter.line_segment(
+                [to_pos(corners[a]).0, to_pos(corners[b]).0],
+                egui::Stroke::new(1.5_f32, edge_col),
+            );
+        }
+        let dim_label = |p: Vec3, text: String| {
+            painter.text(
+                to_pos(p).0,
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(12.0),
+                edge_col,
+            );
+        };
+        dim_label(
+            [dims[0] * 0.5, 0.0, 0.0],
+            format!("{:.1} m", dims[0]),
+        );
+        dim_label(
+            [dims[0], dims[1] * 0.5, 0.0],
+            format!("{:.1} m", dims[1]),
+        );
+        dim_label(
+            [dims[0], dims[1], dims[2] * 0.5],
+            format!("{:.1} m", dims[2]),
+        );
+
+        // Source -> listener lines.
+        let source_m = cell_centre_m(self.source3d, dims, n);
+        if self.show_links3d {
+            let (s_pos, _) = to_pos(source_m);
+            for &(lx, ly, lz) in &self.listeners3d {
+                let lm = cell_centre_m((lx as f32, ly as f32, lz as f32), dims, n);
+                let (l_pos, _) = to_pos(lm);
+                painter.line_segment(
+                    [s_pos, l_pos],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 210, 140, 110),
+                    ),
+                );
+            }
+        }
+
+        // Markers always on top: source orange "S", listeners cyan.
+        let draw_marker = |m: Vec3, label: &str, col: egui::Color32| {
+            let (pos, _) = to_pos(m);
+            painter.circle_filled(pos, 7.0, col);
+            painter.circle_stroke(pos, 7.0, egui::Stroke::new(2.0_f32, egui::Color32::WHITE));
+            painter.text(
+                pos + egui::vec2(10.0, -6.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                col,
+            );
+            pos
+        };
+        let source_col = egui::Color32::from_rgb(255, 150, 40);
+        let listener_col = egui::Color32::from_rgb(60, 220, 235);
+        draw_marker(source_m, "S", source_col);
+        for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+            let lm = cell_centre_m((lx as f32, ly as f32, lz as f32), dims, n);
+            draw_marker(lm, &format!("L{}", i + 1), listener_col);
+        }
+        // Live coordinates while dragging.
+        if let Some(id) = self.drag_marker {
+            let m = cell_centre_m(self.marker_cell(id), dims, n);
+            let (pos, _) = to_pos(m);
+            painter.text(
+                pos + egui::vec2(0.0, -18.0),
+                egui::Align2::CENTER_CENTER,
+                format!("x {:.2} / y {:.2} / z {:.2} m", m[0], m[1], m[2]),
+                egui::FontId::proportional(12.0),
+                egui::Color32::WHITE,
+            );
+        }
+
+        // Axis indicator (bottom-left of the view).
+        let origin = egui::pos2(rect_min[0] + 42.0, rect_min[1] + rect_size[1] - 42.0);
+        let axes: [(Vec3, &str, egui::Color32); 3] = [
+            ([1.0, 0.0, 0.0], "X", egui::Color32::from_rgb(240, 90, 90)),
+            ([0.0, 1.0, 0.0], "Y", egui::Color32::from_rgb(110, 220, 110)),
+            ([0.0, 0.0, 1.0], "Z", egui::Color32::from_rgb(100, 160, 255)),
+        ];
+        for (axis, label, col) in axes {
+            let c = self.camera3d.rotate(axis);
+            let end = origin + egui::vec2(c[0] * 30.0, -c[2] * 30.0);
+            painter.line_segment([origin, end], egui::Stroke::new(2.0_f32, col));
+            painter.text(
+                end + egui::vec2(4.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(12.0),
+                col,
+            );
+        }
+        painter.text(
+            egui::pos2(rect_min[0] + rect_size[0] - 10.0, rect_min[1] + rect_size[1] - 10.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "ドラッグ: 回転 / ホイール: ズーム / 右ドラッグ: 移動 / マーカーをドラッグ: 配置（Shift: 高さ）",
+            egui::FontId::proportional(12.0),
+            egui::Color32::from_rgb(170, 178, 195),
+        );
+    }
+
     fn frame(&mut self, window: &winit::window::Window) {
         // FPS statistics (CPU)
         let now = Instant::now();
@@ -2162,8 +3187,20 @@ impl App {
 
         // Mouse -> CPU obstacle bookkeeping / probe placement
         let grid_pos = self.mouse_to_grid(window);
+        // v0.8 central-view input (3D camera, marker drag, box
+        // tool). When consumed, the legacy brush handling below
+        // skips this frame.
+        let central_consumed = self.handle_central_input(window, grid_pos);
+        self.poll_pressure_readback();
+        if self.in_acoustic_3d()
+            && self.view3d_mode
+            && self.show_pressure3d
+            && self.active_backend() == Backend::Cpu
+        {
+            self.update_pressure_textures_cpu();
+        }
         // Acoustic pulse fires on the click edge (not while held).
-        if self.mouse_down && !self.prev_mouse_down {
+        if self.mouse_down && !self.prev_mouse_down && !central_consumed {
             if self.module == Module::Acoustic
                 && self.brush == Brush::Inject
                 && grid_pos.is_some()
@@ -2225,14 +3262,14 @@ impl App {
             Brush::Erase => Some(0.0),
             _ => None,
         };
-        if self.mouse_down && !self.prev_mouse_down {
+        if self.mouse_down && !self.prev_mouse_down && !central_consumed {
             if wall_value.is_some() {
                 self.drag_start = grid_pos;
                 self.drag_last = grid_pos;
             }
         }
         let in_3d = self.module == Module::Acoustic && self.acoustic_3d;
-        if !self.mouse_down && self.prev_mouse_down {
+        if !self.mouse_down && self.prev_mouse_down && !central_consumed {
             // Release edge: the Rect tool commits its outline now.
             if self.wall_tool == WallTool::Rect {
                 if let (Some(v), Some(a), Some(b)) =
@@ -2248,7 +3285,7 @@ impl App {
             self.drag_start = None;
             self.drag_last = None;
         }
-        if self.mouse_down {
+        if self.mouse_down && !central_consumed {
             if let Some((gx, gy)) = grid_pos {
                 match self.brush {
                     Brush::Obstacle | Brush::Erase => {
@@ -2271,6 +3308,14 @@ impl App {
                             }
                             WallTool::Rect => {
                                 // Committed on release; just track the corner.
+                            }
+                            WallTool::BoxPlace | WallTool::BoxErase => {
+                                // 3D box tools are handled in
+                                // handle_central_input; in 2D they
+                                // fall back to point stamps.
+                                if !in_3d {
+                                    self.rasterise_obstacle(gx, gy, v);
+                                }
                             }
                         }
                         self.drag_last = Some((gx, gy));
@@ -2706,13 +3751,21 @@ impl App {
                                             .on_hover_text("クリック/ドラッグで選択中のエミッターを置く");
                                     }
                                 });
-                                if matches!(self.brush, Brush::Obstacle | Brush::Erase) {
-                                    ui.horizontal(|ui| {
+                                if matches!(self.brush, Brush::Obstacle | Brush::Erase)
+                                    || (self.module == Module::Acoustic && self.acoustic_3d)
+                                {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("壁ツール");
                                         ui.selectable_value(&mut self.wall_tool, WallTool::Point, "点");
                                         ui.selectable_value(&mut self.wall_tool, WallTool::Line, "直線");
                                         ui.selectable_value(&mut self.wall_tool, WallTool::Rect, "矩形")
                                             .on_hover_text("ドラッグして離すと枠を描きます");
+                                        if self.module == Module::Acoustic && self.acoustic_3d {
+                                            ui.selectable_value(&mut self.wall_tool, WallTool::BoxPlace, "箱を置く")
+                                                .on_hover_text("スライス表示でドラッグした範囲に、下の奥行き範囲で箱を置きます");
+                                            ui.selectable_value(&mut self.wall_tool, WallTool::BoxErase, "箱を消す")
+                                                .on_hover_text("スライス表示でドラッグした範囲の箱を消します");
+                                        }
                                     });
                                 }
                                 ui.add(egui::Slider::new(&mut self.brush_radius, 1.0..=24.0).text("ブラシ半径"));
@@ -2721,6 +3774,81 @@ impl App {
                                 }
 
                                 if self.module == Module::Acoustic && self.acoustic_3d {
+                                    ui.separator();
+                                    ui.label("3D 表示");
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.view3d_mode, true, "3Dビュー");
+                                        ui.selectable_value(&mut self.view3d_mode, false, "スライス");
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.checkbox(&mut self.show_walls3d, "壁表示");
+                                        ui.checkbox(&mut self.show_pressure3d, "圧力表示");
+                                        ui.checkbox(&mut self.show_links3d, "音源-リスナー線");
+                                    });
+                                    if ui.button("視点リセット").clicked() {
+                                        self.camera3d.reset();
+                                    }
+                                    if self.surface_capped {
+                                        ui.label(format!(
+                                            "壁表示間引き中（最大 {} 個）",
+                                            MAX_DRAWN_BOXES
+                                        ));
+                                    }
+                                    ui.label("3Dビュー: ドラッグで回転、ホイールでズーム、右ドラッグで移動。音源S・リスナーLは掴んでドラッグ（Shiftで高さ）");
+                                    ui.label("スライス: マーカーをドラッグで移動、Shift+ドラッグ/ホイールで面外方向");
+                                    ui.separator();
+                                    ui.label("箱ツール（スライス表示でドラッグ）");
+                                    ui.checkbox(&mut self.box_full_depth, "全奥行き");
+                                    if !self.box_full_depth {
+                                        let axis_len = match self.slice_plane {
+                                            SlicePlane::Xy => self.room_height_m,
+                                            SlicePlane::Xz => self.room_depth_m,
+                                            SlicePlane::Yz => self.room_width_m,
+                                        };
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.box_depth_start_m,
+                                                0.0..=axis_len,
+                                            )
+                                            .text(format!(
+                                                "奥行き開始 m ({})",
+                                                self.slice_plane.out_axis_name()
+                                            )),
+                                        );
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.box_depth_end_m,
+                                                0.0..=axis_len,
+                                            )
+                                            .text(format!(
+                                                "奥行き終了 m ({})",
+                                                self.slice_plane.out_axis_name()
+                                            )),
+                                        );
+                                    }
+                                    ui.label("配置プリセット（既存の障害物に追加）");
+                                    ui.horizontal_wrapped(|ui| {
+                                        for preset in LayoutPreset::ALL {
+                                            if ui.button(preset.label()).clicked() {
+                                                let byte =
+                                                    self.selected_material as u8 + 1;
+                                                let dims = self.room_dims();
+                                                let changed = apply_layout_preset(
+                                                    &mut self.voxels,
+                                                    self.grid3d,
+                                                    dims,
+                                                    preset,
+                                                    byte,
+                                                );
+                                                self.voxels_dirty = true;
+                                                self.status_msg = format!(
+                                                    "{}（{} ボクセル変更）",
+                                                    preset.label(),
+                                                    changed
+                                                );
+                                            }
+                                        }
+                                    });
                                     ui.separator();
                                     ui.label("3D 表示スライス");
                                     ui.horizontal(|ui| {
@@ -2831,6 +3959,35 @@ impl App {
                             }
                             PanelTab::SourceListener => match self.module {
                                 Module::Acoustic => {
+                                // Room presets (v0.8): dimensions + 6
+                                // face materials in one click.
+                                // Obstacles are kept; switches to 3D.
+                                ui.label("部屋プリセット（寸法と6面の材料を一括設定、障害物は保持）");
+                                ui.horizontal_wrapped(|ui| {
+                                    for preset in ROOM_PRESETS {
+                                        if ui
+                                            .button(preset.name)
+                                            .on_hover_text(format!(
+                                                "{:.1} x {:.1} x {:.1} m",
+                                                preset.dims[0], preset.dims[1], preset.dims[2]
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.room_width_m = preset.dims[0];
+                                            self.room_depth_m = preset.dims[1];
+                                            self.room_height_m = preset.dims[2];
+                                            self.face_materials = preset.face_materials;
+                                            self.materials_dirty = true;
+                                            self.acoustic_3d = true;
+                                            self.view3d_mode = true;
+                                            self.status_msg = format!(
+                                                "部屋プリセット「{}」を適用しました（障害物は保持）",
+                                                preset.name
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.separator();
                                 if self.acoustic_3d {
                                     let g = self.acoustic_grid3d();
                                     let n3 = self.grid3d;
@@ -2893,13 +4050,37 @@ impl App {
                                     );
                                     ui.label("クリックで置く音源/リスナーの面外座標です");
                                     let mut remove_idx3: Option<usize> = None;
-                                    for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
+                                    let mut listener_moved = false;
+                                    for i in 0..self.listeners3d.len() {
+                                        let (lx, ly, lz) = self.listeners3d[i];
                                         ui.horizontal(|ui| {
                                             ui.label(format!("L{}: ({}, {}, {})", i + 1, lx, ly, lz));
                                             if self.listeners3d.len() > 1 && ui.button("削除").clicked() {
                                                 remove_idx3 = Some(i);
                                             }
                                         });
+                                        let max_i = n3 - 1;
+                                        let mut pos = self.listeners3d[i];
+                                        let mut changed = false;
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut pos.0, 0..=max_i).text(format!("L{} x", i + 1)))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut pos.1, 0..=max_i).text(format!("L{} y", i + 1)))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut pos.2, 0..=max_i).text(format!("L{} z", i + 1)))
+                                            .changed();
+                                        if changed {
+                                            self.listeners3d[i] = pos;
+                                            listener_moved = true;
+                                        }
+                                    }
+                                    if listener_moved {
+                                        // Moving a listener invalidates
+                                        // the recording (same as drag).
+                                        self.sync_listeners();
+                                        self.reset_requested = true;
                                     }
                                     if let Some(i) = remove_idx3 {
                                         remove_listener_req = Some(i);
@@ -3272,9 +4453,35 @@ impl App {
                     egui::Id::new("sim_markers"),
                 ));
                 match self.module {
+                    Module::Acoustic if self.acoustic_3d && self.view3d_mode => {
+                        // v0.8 3D room view (software projection).
+                        self.draw_3d_view(
+                            &painter,
+                            [PANEL_WIDTH_POINTS, 0.0],
+                            [sim_w_pt, win_h_pt],
+                        );
+                    }
                     Module::Acoustic if self.acoustic_3d => {
+                        // Box-tool drag preview rectangle.
+                        if matches!(self.wall_tool, WallTool::BoxPlace | WallTool::BoxErase) {
+                            if let (Some(a), Some(b)) = (self.drag_start, self.drag_last) {
+                                let pa = to_screen(a.0, a.1);
+                                let pb = to_screen(b.0, b.1);
+                                let rect = egui::Rect::from_two_pos(pa, pb);
+                                painter.rect(
+                                    rect,
+                                    0.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 180, 80, 50),
+                                    egui::Stroke::new(
+                                        1.5_f32,
+                                        egui::Color32::from_rgb(255, 180, 80),
+                                    ),
+                                );
+                            }
+                        }
                         // Markers appear on the slice they belong to
-                        // (dimmed when within 2 cells of it).
+                        // (dimmed when within 2 cells of it). Source
+                        // orange, listeners cyan (same as 3D view).
                         let draw_marker = |x: u32, y: u32, z: u32, label: &str, color: egui::Color32| {
                             let (u, v, w) = self.slice_plane.from_xyz(x, y, z);
                             let dist = (w as i32 - self.slice_index as i32).abs();
@@ -3301,10 +4508,33 @@ impl App {
                             self.source3d.1 as u32,
                             self.source3d.2 as u32,
                             "S",
-                            egui::Color32::YELLOW,
+                            egui::Color32::from_rgb(255, 150, 40),
                         );
                         for (i, &(lx, ly, lz)) in self.listeners3d.iter().enumerate() {
-                            draw_marker(lx, ly, lz, &format!("{}", i + 1), egui::Color32::LIGHT_GREEN);
+                            draw_marker(
+                                lx,
+                                ly,
+                                lz,
+                                &format!("L{}", i + 1),
+                                egui::Color32::from_rgb(60, 220, 235),
+                            );
+                        }
+                        // Live coordinates while dragging a marker.
+                        if let Some(id) = self.drag_marker {
+                            if let Some((x, y)) = self.slice_marker_pt(window, id) {
+                                let m = cell_centre_m(
+                                    self.marker_cell(id),
+                                    self.room_dims(),
+                                    self.grid3d,
+                                );
+                                painter.text(
+                                    egui::pos2(x, y - 18.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    format!("x {:.2} / y {:.2} / z {:.2} m", m[0], m[1], m[2]),
+                                    egui::FontId::proportional(12.0),
+                                    egui::Color32::WHITE,
+                                );
+                            }
                         }
                     }
                     Module::Acoustic => {
@@ -4043,6 +5273,33 @@ impl App {
                 self.slice_drawn = key;
             }
         }
+        // GPU pressure planes for the 3D view (v0.8): extract the
+        // three planes through the source and copy them to staging
+        // for async readback into egui textures. Skipped while a
+        // previous readback is still in flight.
+        if self.in_acoustic_3d()
+            && self.view3d_mode
+            && self.show_pressure3d
+            && use_gpu
+            && self.pressure_pending.is_none()
+        {
+            self.ensure_pressure_staging();
+            if let (Some(ac), Some(staging)) = (&self.acoustic3d, &self.pressure_staging) {
+                let source = (
+                    self.source3d.0.round() as u32,
+                    self.source3d.1.round() as u32,
+                    self.source3d.2.round() as u32,
+                );
+                ac.dispatch_pressure_planes(
+                    &self.queue,
+                    &mut encoder,
+                    source,
+                    staging,
+                    Self::pressure_padded_row(self.grid3d),
+                );
+                self.pressure_copy_encoded = true;
+            }
+        }
         self.prev_grid_pos = if self.mouse_down { grid_pos } else { None };
         self.prev_mouse_down = self.mouse_down;
         let step_ms = step_start.elapsed().as_secs_f32() * 1000.0;
@@ -4146,6 +5403,20 @@ impl App {
 
         self.queue.submit([encoder.finish()]);
         frame_out.present();
+        if self.pressure_copy_encoded {
+            self.pressure_copy_encoded = false;
+            if let Some(staging) = &self.pressure_staging {
+                let (tx, rx) = channel();
+                for (plane, buf) in staging.iter().enumerate() {
+                    let tx = tx.clone();
+                    buf.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = tx.send((plane, result.is_ok()));
+                    });
+                }
+                self.pressure_pending = Some((rx, self.grid3d));
+                self.pressure_map_results.clear();
+            }
+        }
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             crate::log::log(&format!(
@@ -4509,12 +5780,37 @@ pub fn run() {
                     app.mouse_pos = (position.x, position.y);
                 }
                 winit::event::WindowEvent::MouseInput { state, button, .. } => {
-                    if button == winit::event::MouseButton::Left {
-                        app.mouse_down = state == winit::event::ElementState::Pressed;
-                        if !app.mouse_down {
-                            app.prev_grid_pos = None;
+                    let pressed = state == winit::event::ElementState::Pressed;
+                    match button {
+                        winit::event::MouseButton::Left => {
+                            app.mouse_down = pressed;
+                            if !app.mouse_down {
+                                app.prev_grid_pos = None;
+                            }
                         }
+                        // Right/middle drag pans the 3D view (v0.8).
+                        winit::event::MouseButton::Right => {
+                            app.mouse_right_down = pressed;
+                        }
+                        winit::event::MouseButton::Middle => {
+                            app.mouse_mid_down = pressed;
+                        }
+                        _ => {}
                     }
+                }
+                winit::event::WindowEvent::ModifiersChanged(modifiers) => {
+                    app.shift_down = modifiers.state().shift_key();
+                }
+                winit::event::WindowEvent::MouseWheel { delta, .. } => {
+                    // Accumulated in lines; consumed by the 3D view
+                    // zoom / slice marker depth (v0.8). egui also
+                    // receives the event for panel scrolling.
+                    app.wheel_delta += match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => {
+                            (p.y / 40.0) as f32
+                        }
+                    };
                 }
                 winit::event::WindowEvent::RedrawRequested => {
                     app.frame(&window);

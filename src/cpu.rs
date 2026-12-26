@@ -132,6 +132,7 @@ impl CpuWaveSim {
                 px[3] = 255;
             });
     }
+
 }
 
 // ---------------------------------------------------------------- Fluid
@@ -1091,6 +1092,30 @@ impl CpuAcoustic3dSim {
                     px[2] = to_byte(-p * 1.6);
                 }
                 px[3] = 255;
+            });
+    }
+
+    /// Pressure-plane RGBA for the 3D view (v0.8): same colormap as
+    /// render_slice_rgba, but alpha follows |p| (see
+    /// view3d::pressure_rgba) so quiet areas stay translucent.
+    pub fn render_pressure_plane_rgba(
+        &self,
+        plane: crate::acoustic::SlicePlane,
+        index: u32,
+        out: &mut Vec<u8>,
+    ) {
+        let n = self.n;
+        let slice = self.curr_slice(plane, index);
+        out.resize((n as usize) * (n as usize) * 4, 0);
+        out.par_chunks_mut(4)
+            .enumerate()
+            .for_each(|(j, px)| {
+                let u = (j % n as usize) as u32;
+                let v = (j / n as usize) as u32;
+                let (x, y, z) = plane.to_xyz(u, v, index.min(n - 1));
+                let wall =
+                    self.voxels[clamp_idx3(x as i32, y as i32, z as i32, n)] > 0;
+                px.copy_from_slice(&crate::view3d::pressure_rgba(slice[j], wall));
             });
     }
 }

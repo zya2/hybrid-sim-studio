@@ -1340,7 +1340,9 @@ pub struct Acoustic3dSliceParams {
     pub n: u32,
     pub slice_plane: u32,
     pub slice_index: u32,
-    pub _pad: u32,
+    /// 0 = opaque slice display; 1 = alpha follows |p| (v0.8
+    /// pressure planes in the 3D view).
+    pub alpha_mode: u32,
 }
 
 pub struct Acoustic3dSim {
@@ -1366,6 +1368,14 @@ pub struct Acoustic3dSim {
     slice_uniform: wgpu::Buffer,
     slice_pipeline: wgpu::ComputePipeline,
     slice_bind_groups: [wgpu::BindGroup; 3],
+    /// Pressure-plane extraction for the 3D view (v0.8): three
+    /// n x n RGBA textures (XY/XZ/YZ through the source) written by
+    /// the same slice shader with alpha_mode = 1, then copied to
+    /// app-owned staging buffers for egui texture upload.
+    plane_textures: [wgpu::Texture; 3],
+    plane_uniforms: [wgpu::Buffer; 3],
+    /// Bind groups indexed [rotation][plane].
+    plane_bind_groups: [[wgpu::BindGroup; 3]; 3],
     rotation: usize,
 }
 
@@ -1442,7 +1452,7 @@ impl Acoustic3dSim {
             n,
             slice_plane: 0,
             slice_index: 0,
-            _pad: 0,
+            alpha_mode: 0,
         };
         let slice_uniform = gpu::uniform_buffer(device, "acoustic3d slice params", &slice_params);
         let slice_layout = gpu::compute_layout(
@@ -1478,6 +1488,64 @@ impl Acoustic3dSim {
             )
         });
 
+        // Pressure planes (v0.8): same slice pipeline, one texture
+        // + uniform per plane so all three can be dispatched into a
+        // single encoder (queue.write_buffer cannot interleave with
+        // encoder commands).
+        let plane_textures = [0, 1, 2].map(|i| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(&format!("acoustic3d pressure plane {i}")),
+                size: wgpu::Extent3d {
+                    width: n,
+                    height: n,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let plane_views: Vec<wgpu::TextureView> = plane_textures
+            .iter()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
+        let plane_uniforms = [0, 1, 2].map(|plane| {
+            gpu::uniform_buffer(
+                device,
+                "acoustic3d pressure plane params",
+                &Acoustic3dSliceParams {
+                    n,
+                    slice_plane: plane,
+                    slice_index: n / 2,
+                    alpha_mode: 1,
+                },
+            )
+        });
+        let plane_bind_groups = rotations.map(|(c, _, _)| {
+            [0usize, 1, 2].map(|plane| {
+                gpu::bind_group(
+                    device,
+                    "acoustic3d pressure plane bg",
+                    &slice_layout,
+                    &[
+                        wgpu::BindGroupEntry { binding: 0, resource: gpu::buf_res(&fields[c]) },
+                        wgpu::BindGroupEntry { binding: 1, resource: gpu::buf_res(&voxels) },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: gpu::buf_res(&plane_uniforms[plane]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&plane_views[plane]),
+                        },
+                    ],
+                )
+            })
+        });
+
         Self {
             n,
             fields,
@@ -1492,6 +1560,9 @@ impl Acoustic3dSim {
             slice_uniform,
             slice_pipeline,
             slice_bind_groups,
+            plane_textures,
+            plane_uniforms,
+            plane_bind_groups,
             rotation: 0,
         }
     }
@@ -1509,7 +1580,7 @@ impl Acoustic3dSim {
             n: self.n,
             slice_plane: plane.index(),
             slice_index: index.min(self.n - 1),
-            _pad: 0,
+            alpha_mode: 0,
         };
         queue.write_buffer(&self.slice_uniform, 0, bytemuck::bytes_of(&params));
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1523,6 +1594,73 @@ impl Acoustic3dSim {
             self.n,
             self.n,
         );
+    }
+
+    /// Extract the three pressure planes through the source cell
+    /// (XY at z, XZ at y, YZ at x) into the plane textures and copy
+    /// them into the caller's staging buffers (v0.8, 3D view).
+    /// Staging layout: rows of `padded_bytes_per_row` bytes, n rows.
+    /// The caller maps the staging buffers after submit.
+    pub fn dispatch_pressure_planes(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source_cell: (u32, u32, u32),
+        staging: &[wgpu::Buffer; 3],
+        padded_bytes_per_row: u32,
+    ) {
+        let indices = [source_cell.2, source_cell.1, source_cell.0];
+        for plane in 0..3 {
+            let params = Acoustic3dSliceParams {
+                n: self.n,
+                slice_plane: plane as u32,
+                slice_index: indices[plane].min(self.n - 1),
+                alpha_mode: 1,
+            };
+            queue.write_buffer(
+                &self.plane_uniforms[plane],
+                0,
+                bytemuck::bytes_of(&params),
+            );
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("acoustic3d pressure planes"),
+                timestamp_writes: None,
+            });
+            for plane in 0..3 {
+                gpu::dispatch(
+                    &mut pass,
+                    &self.slice_pipeline,
+                    &self.plane_bind_groups[self.rotation][plane],
+                    self.n,
+                    self.n,
+                );
+            }
+        }
+        for plane in 0..3 {
+            encoder.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture {
+                    texture: &self.plane_textures[plane],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::ImageCopyBuffer {
+                    buffer: &staging[plane],
+                    layout: wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: Some(self.n),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: self.n,
+                    height: self.n,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     /// Upload the voxel map (one byte per voxel; packed here).

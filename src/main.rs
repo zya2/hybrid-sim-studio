@@ -8,6 +8,7 @@ mod log;
 mod fluid;
 mod gpu;
 mod project;
+mod view3d;
 mod wave;
 
 fn main() {
