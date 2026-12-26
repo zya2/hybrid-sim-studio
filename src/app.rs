@@ -27,6 +27,73 @@ use crate::wave::{WaveParams, WaveSim};
 
 pub const PANEL_WIDTH_POINTS: f32 = 280.0;
 
+/// Storage buffers needed by the widest compute shader stage.
+/// Acoustic 2D/3D each bind seven; request eight for headroom.
+/// A regression test counts the acoustic WGSL declarations and
+/// fails if a future shader change outgrows this request.
+const MAX_STORAGE_BUFFERS_NEEDED: u32 = 8;
+/// Largest single storage-buffer binding: one 256^3 f32 field.
+const MAX_STORAGE_BUFFER_BINDING_SIZE_NEEDED: u32 = 256 * 256 * 256 * 4;
+/// Largest buffer created anywhere in the app (same 256^3 field).
+const MAX_BUFFER_SIZE_NEEDED: u64 = MAX_STORAGE_BUFFER_BINDING_SIZE_NEEDED as u64;
+/// Largest workgroup-memory tile (3D acoustic: 10x10x6 f32).
+const MAX_COMPUTE_WORKGROUP_STORAGE_SIZE_NEEDED: u32 = 10 * 10 * 6 * 4;
+/// Largest workgroup: 16x16, 8x8x4 and 256x1x1 are all 256.
+const MAX_COMPUTE_INVOCATIONS_PER_WORKGROUP_NEEDED: u32 = 256;
+/// Largest dispatch dimension: 100k particles / 256 threads.
+const MAX_COMPUTE_WORKGROUPS_PER_DIMENSION_NEEDED: u32 = 391;
+
+/// Device limits to request from an adapter.
+///
+/// Start from wgpu's conservative downlevel set, then raise only
+/// the limits our shaders/buffers actually need. Every raised
+/// value is clamped to what the adapter reports, so a limited
+/// adapter can still create a device and let only the affected
+/// module fall back to CPU. In particular, downlevel defaults cap
+/// storage buffers per shader stage at four, while both acoustic
+/// shaders bind seven; requesting that cap made Acoustic GPU
+/// creation fail validation on otherwise capable GPUs.
+fn required_device_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+
+    limits.max_storage_buffers_per_shader_stage =
+        MAX_STORAGE_BUFFERS_NEEDED.min(adapter_limits.max_storage_buffers_per_shader_stage);
+    limits.max_storage_buffer_binding_size = limits
+        .max_storage_buffer_binding_size
+        .max(MAX_STORAGE_BUFFER_BINDING_SIZE_NEEDED)
+        .min(adapter_limits.max_storage_buffer_binding_size);
+    limits.max_buffer_size = limits
+        .max_buffer_size
+        .max(MAX_BUFFER_SIZE_NEEDED)
+        .min(adapter_limits.max_buffer_size);
+    limits.max_compute_workgroup_storage_size = limits
+        .max_compute_workgroup_storage_size
+        .max(MAX_COMPUTE_WORKGROUP_STORAGE_SIZE_NEEDED)
+        .min(adapter_limits.max_compute_workgroup_storage_size);
+    limits.max_compute_invocations_per_workgroup = limits
+        .max_compute_invocations_per_workgroup
+        .max(MAX_COMPUTE_INVOCATIONS_PER_WORKGROUP_NEEDED)
+        .min(adapter_limits.max_compute_invocations_per_workgroup);
+    limits.max_compute_workgroup_size_x = limits
+        .max_compute_workgroup_size_x
+        .max(16)
+        .min(adapter_limits.max_compute_workgroup_size_x);
+    limits.max_compute_workgroup_size_y = limits
+        .max_compute_workgroup_size_y
+        .max(16)
+        .min(adapter_limits.max_compute_workgroup_size_y);
+    limits.max_compute_workgroup_size_z = limits
+        .max_compute_workgroup_size_z
+        .max(4)
+        .min(adapter_limits.max_compute_workgroup_size_z);
+    limits.max_compute_workgroups_per_dimension = limits
+        .max_compute_workgroups_per_dimension
+        .max(MAX_COMPUTE_WORKGROUPS_PER_DIMENSION_NEEDED)
+        .min(adapter_limits.max_compute_workgroups_per_dimension);
+
+    limits
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Module {
     Wave,
@@ -149,9 +216,9 @@ struct App {
     fluid: Option<FluidSim>,
     acoustic: Option<AcousticSim>,
     acoustic3d: Option<Acoustic3dSim>,
-    /// Why GPU sim creation failed, if it did. Shown in red in the panel;
-    /// CPU mode remains available whenever this is set.
-    gpu_error: Option<String>,
+    /// Short per-module GPU creation failures. A listed module runs
+    /// on its CPU solver; unlisted modules may still use the GPU.
+    gpu_errors: Vec<String>,
     obstacles: Vec<f32>,
     obstacles_dirty: bool,
     /// Material id per cell (meaningful on wall cells, v0.5).
@@ -394,11 +461,19 @@ impl App {
                 "request_device attempt {i}: name={:?} device_type={:?} backend={:?}",
                 info.name, info.device_type, info.backend
             ));
-            // Downlevel limits are the conservative set this app actually
-            // needs; Limits::default() asks for more than some integrated
-            // GPUs / software adapters grant.
-            let required_limits =
-                wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+            // Downlevel limits are the conservative base, raised only
+            // where our shaders need more (notably storage buffers:
+            // downlevel allows 4 per stage, acoustic binds 7) and
+            // clamped to this adapter. See required_device_limits.
+            let adapter_limits = adapter.limits();
+            let required_limits = required_device_limits(&adapter_limits);
+            crate::log::log(&format!(
+                "request_device limits: adapter max_storage_buffers_per_shader_stage={} max_storage_buffer_binding_size={}; requesting {} and {}",
+                adapter_limits.max_storage_buffers_per_shader_stage,
+                adapter_limits.max_storage_buffer_binding_size,
+                required_limits.max_storage_buffers_per_shader_stage,
+                required_limits.max_storage_buffer_binding_size,
+            ));
             match adapter
                 .request_device(
                     &wgpu::DeviceDescriptor {
@@ -412,10 +487,15 @@ impl App {
             {
                 Ok((device, queue)) => {
                     crate::log::log(&format!(
-                        "device created on adapter {i}: features={:?} limits.max_buffer_size={} limits.max_storage_buffer_binding_size={} limits.max_compute_workgroups_per_dimension={}",
+                        "device created on adapter {i}: name={:?} backend={:?} features={:?} limits.max_storage_buffers_per_shader_stage={} limits.max_buffer_size={} limits.max_storage_buffer_binding_size={} limits.max_compute_workgroup_storage_size={} limits.max_compute_invocations_per_workgroup={} limits.max_compute_workgroups_per_dimension={}",
+                        info.name,
+                        info.backend,
                         device.features(),
+                        device.limits().max_storage_buffers_per_shader_stage,
                         device.limits().max_buffer_size,
                         device.limits().max_storage_buffer_binding_size,
+                        device.limits().max_compute_workgroup_storage_size,
+                        device.limits().max_compute_invocations_per_workgroup,
                         device.limits().max_compute_workgroups_per_dimension,
                     ));
                     chosen = Some((adapter, device, queue));
@@ -545,26 +625,30 @@ impl App {
         let mut wave: Option<WaveSim> = None;
         let mut fluid: Option<FluidSim> = None;
         let mut acoustic: Option<AcousticSim> = None;
-        let mut gpu_error: Option<String> = None;
+        let mut gpu_errors: Vec<String> = Vec::new();
         if backend == Backend::Gpu {
             crate::log::log("GPU sim creation start (Wave)");
             crate::log::log("GPU sim creation start (Fluid)");
-            crate::log::log("GPU sim creation start (Acoustic)");
+            crate::log::log("GPU sim creation start (Acoustic 2D)");
             let sims = create_gpu_sims(&device, grid, grid3d, false, &display_view).await;
+            gpu_errors = sims.error_messages();
             wave = sims.wave;
             fluid = sims.fluid;
             acoustic = sims.acoustic;
-            gpu_error = sims.error;
             crate::log::log(&format!(
-                "GPU sim creation done: wave={} fluid={} acoustic={} error={:?}",
+                "GPU sim creation done: wave={} fluid={} acoustic={} errors={:?}",
                 wave.is_some(),
                 fluid.is_some(),
                 acoustic.is_some(),
-                gpu_error
+                gpu_errors
             ));
-            if wave.is_none() && fluid.is_none() && acoustic.is_none() && gpu_error.is_some() {
+            if wave.is_none() && fluid.is_none() && acoustic.is_none() && !gpu_errors.is_empty() {
                 backend = Backend::Cpu;
-                crate::log::log("GPU sims unavailable; falling back to CPU backend");
+                crate::log::log("all GPU sims unavailable; falling back to CPU backend");
+            } else if !gpu_errors.is_empty() {
+                crate::log::log(
+                    "some GPU sims unavailable; only those modules will use CPU solvers",
+                );
             }
         } else {
             crate::log::log("GPU sim creation skipped (initial backend is CPU)");
@@ -708,7 +792,7 @@ impl App {
             fluid,
             acoustic,
             acoustic3d: None,
-            gpu_error,
+            gpu_errors,
             obstacles: vec![0.0; (grid * grid) as usize],
             obstacles_dirty: true,
             material_map: vec![0; (grid * grid) as usize],
@@ -824,13 +908,19 @@ impl App {
         self.display_size = n;
         self.display_texture = create_display_texture(&self.device, n);
         let view = self.display_texture.create_view(&Default::default());
-        // GPU sims are only recreated when the GPU backend is active; in
-        // CPU mode they are created lazily on the first switch to GPU.
+        // GPU sims are recreated unless CPU is explicitly selected.
+        // Retrying after a grid/dimension change also lets a module
+        // recover when creation failed only at the previous size
+        // (for example a 256^3 allocation limit). A software adapter
+        // in Auto mode stays on the CPU solvers without repeated
+        // doomed creation attempts.
         self.wave = None;
         self.fluid = None;
         self.acoustic = None;
         self.acoustic3d = None;
-        if self.backend == Backend::Gpu {
+        if self.mode != ComputeMode::Cpu
+            && !(self.software_adapter && self.mode == ComputeMode::Auto)
+        {
             crate::log::log(&format!("rebuild_display {n}: GPU sim creation start"));
             let sims = create_gpu_sims_blocking(
                 &self.device,
@@ -839,26 +929,31 @@ impl App {
                 self.acoustic_3d,
                 &view,
             );
+            self.gpu_errors = sims.error_messages();
             self.wave = sims.wave;
             self.fluid = sims.fluid;
             self.acoustic = sims.acoustic;
             self.acoustic3d = sims.acoustic3d;
             crate::log::log(&format!(
-                "rebuild_display {n}: GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} error={:?}",
+                "rebuild_display {n}: GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} errors={:?}",
                 self.wave.is_some(),
                 self.fluid.is_some(),
                 self.acoustic.is_some(),
                 self.acoustic3d.is_some(),
-                sims.error
+                self.gpu_errors
             ));
-            if sims.error.is_some() {
-                self.gpu_error = sims.error;
-                if !self.gpu_sims_any() {
-                    self.backend = Backend::Cpu;
-                    crate::log::log("rebuild_display: GPU sims unavailable; falling back to CPU backend");
+            if self.gpu_sims_any() {
+                self.backend = Backend::Gpu;
+                if !self.gpu_errors.is_empty() {
+                    crate::log::log(
+                        "rebuild_display: some GPU sims unavailable; only those modules will use CPU solvers",
+                    );
                 }
             } else {
-                self.gpu_error = None;
+                self.backend = Backend::Cpu;
+                crate::log::log(
+                    "rebuild_display: all GPU sims unavailable; falling back to CPU backend",
+                );
             }
         }
         self.obstacles_dirty = true;
@@ -942,6 +1037,34 @@ impl App {
             || self.fluid.is_some()
             || self.acoustic.is_some()
             || self.acoustic3d.is_some()
+    }
+
+    /// Whether the currently selected module has a GPU sim.
+    /// GPU creation is fault-isolated per module, so this can be
+    /// false for Acoustic while Wave/Fluid still run on the GPU.
+    fn active_module_gpu_available(&self) -> bool {
+        match self.module {
+            Module::Wave => self.wave.is_some(),
+            Module::Fluid => self.fluid.is_some(),
+            Module::Acoustic => {
+                if self.acoustic_3d {
+                    self.acoustic3d.is_some()
+                } else {
+                    self.acoustic.is_some()
+                }
+            }
+        }
+    }
+
+    /// Backend actually running the selected module. The global
+    /// backend stays GPU when at least one module can use it;
+    /// a module whose GPU creation failed reports CPU here.
+    fn active_backend(&self) -> Backend {
+        if self.backend == Backend::Gpu && self.active_module_gpu_available() {
+            Backend::Gpu
+        } else {
+            Backend::Cpu
+        }
     }
 
     /// Clear all acoustic run state (history, clocks, analysis).
@@ -1472,6 +1595,16 @@ impl App {
         if mode != self.mode {
             self.apply_mode(mode);
         }
+        if self.acoustic_3d
+            && self.acoustic3d.is_none()
+            && self.mode != ComputeMode::Cpu
+            && !(self.software_adapter && self.mode == ComputeMode::Auto)
+        {
+            // The display size may already match grid3d, in which
+            // case the frame loop would not rebuild and the 3D GPU
+            // sim would never be attempted.
+            self.rebuild_display();
+        }
         self.reset_requested = true;
         self.status_msg = "プロジェクトを読み込みました".to_string();
         crate::log::log(&format!(
@@ -1704,9 +1837,12 @@ impl App {
     fn apply_mode(&mut self, mode: ComputeMode) {
         self.mode = mode;
         let mut backend = self.resolve_backend(mode);
+        if mode == ComputeMode::Cpu || (mode == ComputeMode::Auto && self.software_adapter) {
+            self.gpu_errors.clear();
+        }
         // Lazy GPU sim creation: in a CPU-fallback session the GPU sims do
-        // not exist yet. Create them now; on failure stay on CPU and keep
-        // the error visible in the panel.
+        // not exist yet. Create them now. Creation is fault-isolated per
+        // module: successful modules use GPU, failed ones use CPU.
         if backend == Backend::Gpu
             && (self.wave.is_none()
                 || self.fluid.is_none()
@@ -1734,28 +1870,43 @@ impl App {
             if sims.acoustic3d.is_some() {
                 self.acoustic3d = sims.acoustic3d;
             }
+            // Keep only failures for modules that are still missing
+            // after merging. A retained sim from an earlier creation
+            // must not be reported as a CPU fallback.
+            self.gpu_errors = sims
+                .errors
+                .iter()
+                .filter(|e| match e.module {
+                    GpuModule::Wave => self.wave.is_none(),
+                    GpuModule::Fluid => self.fluid.is_none(),
+                    GpuModule::Acoustic2d => self.acoustic.is_none(),
+                    GpuModule::Acoustic3d => self.acoustic3d.is_none(),
+                })
+                .map(|e| e.message.clone())
+                .collect();
             crate::log::log(&format!(
-                "apply_mode: lazy GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} error={:?}",
+                "apply_mode: lazy GPU sim creation done: wave={} fluid={} acoustic={} acoustic3d={} errors={:?}",
                 self.wave.is_some(),
                 self.fluid.is_some(),
                 self.acoustic.is_some(),
                 self.acoustic3d.is_some(),
-                sims.error
+                self.gpu_errors
             ));
             // Fresh GPU sims need the current obstacles/materials.
             self.obstacles_dirty = true;
             self.materials_dirty = true;
             self.voxels_dirty = true;
             self.particles_reset = true;
-            match sims.error {
-                Some(e) => {
-                    self.gpu_error = Some(e);
-                    if !self.gpu_sims_any() {
-                        backend = Backend::Cpu;
-                    }
-                }
-                None => self.gpu_error = None,
+            if !self.gpu_sims_any() {
+                backend = Backend::Cpu;
             }
+        } else if backend == Backend::Gpu
+            && self.wave.is_some()
+            && self.fluid.is_some()
+            && self.acoustic.is_some()
+            && (!self.acoustic_3d || self.acoustic3d.is_some())
+        {
+            self.gpu_errors.clear();
         }
         if backend != self.backend {
             self.backend = backend;
@@ -2193,7 +2344,11 @@ impl App {
                         "Hybrid Sim Studio v{}",
                         env!("CARGO_PKG_VERSION")
                     ));
-                    match self.backend {
+                    // Header shows the selected module's effective
+                    // backend: GPU creation is isolated per module,
+                    // so Acoustic can be on CPU while Wave/Fluid
+                    // still run on the GPU.
+                    match self.active_backend() {
                         Backend::Gpu => {
                             ui.label(format!("Backend: GPU ({})", self.adapter_name));
                         }
@@ -2202,22 +2357,38 @@ impl App {
                                 "Backend: CPU (Rayon, {} threads)",
                                 rayon::current_num_threads()
                             ));
-                            ui.label(format!("描画アダプタ: {}", self.adapter_name));
+                            if self.backend == Backend::Gpu && self.gpu_sims_any() {
+                                ui.label(format!(
+                                    "GPUアダプタ: {}（他モジュールではGPU利用可）",
+                                    self.adapter_name
+                                ));
+                            } else {
+                                ui.label(format!("描画アダプタ: {}", self.adapter_name));
+                            }
                         }
                     }
                     ui.label(format!(
                         "FPS: {:.1} / ステップ時間: {:.2} ms",
                         self.fps_ema, self.step_ms_ema
                     ));
-                    if let Some(err) = &self.gpu_error {
-                        ui.colored_label(
-                            egui::Color32::RED,
-                            format!("GPU初期化エラー: {err}"),
-                        );
-                        ui.colored_label(
-                            egui::Color32::RED,
-                            "GPUは使えませんが、CPUモードは利用できます",
-                        );
+                    if self.mode != ComputeMode::Cpu && !self.gpu_errors.is_empty() {
+                        for err in &self.gpu_errors {
+                            ui.colored_label(
+                                egui::Color32::RED,
+                                format!("GPUフォールバック: {err}"),
+                            );
+                        }
+                        if self.gpu_sims_any() {
+                            ui.colored_label(
+                                egui::Color32::RED,
+                                "上記モジュールだけCPUで実行し、他はGPUを使います",
+                            );
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::RED,
+                                "全モジュールをCPUで実行します",
+                            );
+                        }
                     }
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.module, Module::Wave, "Wave 波動");
@@ -2303,7 +2474,7 @@ impl App {
                                         g.cells,
                                         acoustic3d_memory_mb(self.grid3d)
                                     ));
-                                    if self.backend == Backend::Cpu && self.grid3d >= 192 {
+                                    if self.active_backend() == Backend::Cpu && self.grid3d >= 192 {
                                         ui.colored_label(
                                             egui::Color32::from_rgb(255, 165, 0),
                                             "警告: CPU計算で 192^3 以上は非常に遅くなります（GPU推奨）",
@@ -2498,14 +2669,18 @@ impl App {
                                 }
 
                                 ui.separator();
-                                match self.backend {
+                                match self.active_backend() {
                                     Backend::Gpu => {
                                         ui.label("CPU: UI / 障害物 / 統計 / 解析");
-                                        ui.label("GPU: シミュレーション本体 (Compute Shader)");
+                                        ui.label("GPU: 現在モジュールのシミュレーション本体 (Compute Shader)");
                                     }
                                     Backend::Cpu => {
-                                        ui.label("CPU: UI / 障害物 / 統計 + シミュレーション本体 (Rayon)");
-                                        ui.label("GPU: 表示のみ (テクスチャ描画)");
+                                        ui.label("CPU: UI / 障害物 / 統計 + 現在モジュールの本体 (Rayon)");
+                                        if self.backend == Backend::Gpu && self.gpu_sims_any() {
+                                            ui.label("GPU: 他モジュールの計算 + 表示");
+                                        } else {
+                                            ui.label("GPU: 表示のみ (テクスチャ描画)");
+                                        }
                                     }
                                 }
                             }
@@ -2675,7 +2850,7 @@ impl App {
                                         g.cells,
                                         acoustic3d_memory_mb(n3)
                                     ));
-                                    if self.backend == Backend::Cpu && n3 >= 192 {
+                                    if self.active_backend() == Backend::Cpu && n3 >= 192 {
                                         ui.colored_label(
                                             egui::Color32::from_rgb(255, 165, 0),
                                             "警告: CPU計算で 192^3 以上は非常に遅くなります（GPU推奨）",
@@ -3226,6 +3401,15 @@ impl App {
             } else {
                 "2D音響モードに切り替えました".to_string()
             };
+            if self.acoustic_3d
+                && self.acoustic3d.is_none()
+                && self.mode != ComputeMode::Cpu
+                && !(self.software_adapter && self.mode == ComputeMode::Auto)
+            {
+                // Attempt 3D GPU creation even when grid == grid3d
+                // and the display texture size does not change.
+                self.rebuild_display();
+            }
         }
         // Display texture must match the active sim's output size.
         if self.display_size != self.display_n() {
@@ -3301,7 +3485,7 @@ impl App {
                 self.status_msg = format!("リスナー {} を削除しました", i + 1);
             }
         }
-        if self.module != module_before && self.backend == Backend::Cpu {
+        if self.module != module_before && self.active_backend() == Backend::Cpu {
             // Show the newly selected module's CPU field right away.
             self.upload_cpu_display();
         }
@@ -3401,7 +3585,7 @@ impl App {
             self.reset_acoustic_state();
             self.fluid_sim_time = 0.0;
             self.reset_requested = false;
-            if self.backend == Backend::Cpu {
+            if self.active_backend() == Backend::Cpu {
                 // Show the cleared field immediately, even while paused.
                 self.upload_cpu_display();
             }
@@ -3416,18 +3600,7 @@ impl App {
         let mut schedule_probe = false;
         // Per-module effective GPU use: even in GPU backend, a module whose
         // GPU sim failed to create falls back to the CPU step for that module.
-        let use_gpu = self.backend == Backend::Gpu
-            && match self.module {
-                Module::Wave => self.wave.is_some(),
-                Module::Fluid => self.fluid.is_some(),
-                Module::Acoustic => {
-                    if self.acoustic_3d {
-                        self.acoustic3d.is_some()
-                    } else {
-                        self.acoustic.is_some()
-                    }
-                }
-            };
+        let use_gpu = self.active_backend() == Backend::Gpu;
         if do_step && !use_gpu {
             // ---- CPU solvers (Rayon) -> RGBA -> display texture ----
             match self.module {
@@ -3976,8 +4149,10 @@ impl App {
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             crate::log::log(&format!(
-                "first frame rendered (backend={:?}, module={:?})",
-                self.backend, self.module
+                "first frame rendered (backend={:?}, active_backend={:?}, module={:?})",
+                self.backend,
+                self.active_backend(),
+                self.module
             ));
         }
 
@@ -4012,19 +4187,86 @@ fn add_candidate(
     }
 }
 
+/// A GPU sim that can independently fall back to its CPU solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuModule {
+    Wave,
+    Fluid,
+    Acoustic2d,
+    Acoustic3d,
+}
+
+impl GpuModule {
+    fn label(self) -> &'static str {
+        match self {
+            GpuModule::Wave => "Wave",
+            GpuModule::Fluid => "Fluid",
+            GpuModule::Acoustic2d => "Acoustic 2D",
+            GpuModule::Acoustic3d => "Acoustic 3D",
+        }
+    }
+}
+
+/// One module's GPU creation failure, with a short panel message.
+/// The full wgpu error is written to the log at creation time.
+struct GpuModuleError {
+    module: GpuModule,
+    message: String,
+}
+
 /// The GPU sims, each fault-isolated (see create_gpu_sims).
 struct GpuSims {
     wave: Option<WaveSim>,
     fluid: Option<FluidSim>,
     acoustic: Option<AcousticSim>,
     acoustic3d: Option<Acoustic3dSim>,
-    error: Option<String>,
+    errors: Vec<GpuModuleError>,
+}
+
+impl GpuSims {
+    fn error_messages(&self) -> Vec<String> {
+        self.errors.iter().map(|e| e.message.clone()).collect()
+    }
+}
+
+/// Shorten a wgpu creation error for the panel. The full error
+/// stays in hybrid-sim-studio.log; the panel only needs to say
+/// which module fell back to CPU and the broad reason.
+fn short_gpu_error(module: GpuModule, error: &wgpu::Error) -> String {
+    let text = error.to_string();
+    let reason = if text.contains("Too many bindings of type StorageBuffers")
+        || text.contains("max_storage_buffers_per_shader_stage")
+    {
+        "storage buffer上限不足".to_string()
+    } else if text.contains("max_storage_buffer_binding_size")
+        || text.contains("max_buffer_size")
+    {
+        "バッファサイズ上限不足".to_string()
+    } else if matches!(error, wgpu::Error::OutOfMemory { .. }) {
+        "GPUメモリ不足".to_string()
+    } else {
+        let first = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("GPU初期化失敗");
+        let mut short: String = first.chars().take(100).collect();
+        if first.chars().count() > 100 {
+            short.push('…');
+        }
+        short
+    };
+    format!(
+        "{}はCPUで実行（GPU初期化失敗: {}）",
+        module.label(),
+        reason
+    )
 }
 
 /// Create the GPU sims with validation fault isolation: each sim is built
-/// inside its own error scope; a validation error discards that sim and is
-/// returned as a message instead of poisoning the whole app. The caller
-/// decides whether the session continues on the CPU solvers.
+/// inside its own error scope; a validation error discards only that sim
+/// and returns a per-module message. Successful modules keep using GPU;
+/// failed modules use their CPU solvers.
 async fn create_gpu_sims(
     device: &wgpu::Device,
     grid: u32,
@@ -4032,7 +4274,7 @@ async fn create_gpu_sims(
     dim3d: bool,
     display_view: &wgpu::TextureView,
 ) -> GpuSims {
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<GpuModuleError> = Vec::new();
 
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let wave = WaveSim::new(device, grid, grid, display_view);
@@ -4040,7 +4282,10 @@ async fn create_gpu_sims(
     let wave = match device.pop_error_scope().await {
         Some(e) => {
             crate::log::log(&format!("GPU WaveSim creation FAILED: {e}"));
-            errors.push(format!("Wave: {e}"));
+            errors.push(GpuModuleError {
+                module: GpuModule::Wave,
+                message: short_gpu_error(GpuModule::Wave, &e),
+            });
             None
         }
         None => Some(wave),
@@ -4052,7 +4297,10 @@ async fn create_gpu_sims(
     let fluid = match device.pop_error_scope().await {
         Some(e) => {
             crate::log::log(&format!("GPU FluidSim creation FAILED: {e}"));
-            errors.push(format!("Fluid: {e}"));
+            errors.push(GpuModuleError {
+                module: GpuModule::Fluid,
+                message: short_gpu_error(GpuModule::Fluid, &e),
+            });
             None
         }
         None => Some(fluid),
@@ -4064,7 +4312,10 @@ async fn create_gpu_sims(
     let acoustic = match device.pop_error_scope().await {
         Some(e) => {
             crate::log::log(&format!("GPU AcousticSim creation FAILED: {e}"));
-            errors.push(format!("Acoustic: {e}"));
+            errors.push(GpuModuleError {
+                module: GpuModule::Acoustic2d,
+                message: short_gpu_error(GpuModule::Acoustic2d, &e),
+            });
             None
         }
         None => Some(acoustic),
@@ -4082,7 +4333,10 @@ async fn create_gpu_sims(
         match device.pop_error_scope().await {
             Some(e) => {
                 crate::log::log(&format!("GPU Acoustic3dSim creation FAILED: {e}"));
-                errors.push(format!("Acoustic3D: {e}"));
+                errors.push(GpuModuleError {
+                    module: GpuModule::Acoustic3d,
+                    message: short_gpu_error(GpuModule::Acoustic3d, &e),
+                });
                 None
             }
             None => Some(sim),
@@ -4091,17 +4345,12 @@ async fn create_gpu_sims(
         None
     };
 
-    let error = if errors.is_empty() {
-        None
-    } else {
-        Some(errors.join("; "))
-    };
     GpuSims {
         wave,
         fluid,
         acoustic,
         acoustic3d,
-        error,
+        errors,
     }
 }
 
@@ -4279,4 +4528,74 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn storage_binding_count(shader: &str) -> usize {
+        shader.matches("var<storage").count()
+    }
+
+    #[test]
+    fn acoustic_shaders_fit_requested_storage_buffer_limit() {
+        // Regression guard for v0.7.0: downlevel defaults allowed
+        // only four storage buffers per shader stage, while both
+        // acoustic shaders bind seven, so Acoustic GPU creation
+        // failed validation and silently fell back to CPU.
+        assert!(MAX_STORAGE_BUFFERS_NEEDED >= 7);
+        for (name, shader) in [
+            ("acoustic.wgsl", include_str!("shaders/acoustic.wgsl")),
+            (
+                "acoustic3d.wgsl",
+                include_str!("shaders/acoustic3d.wgsl"),
+            ),
+        ] {
+            let count = storage_binding_count(shader);
+            assert_eq!(count, 7, "{name} storage binding count changed");
+            assert!(
+                count <= MAX_STORAGE_BUFFERS_NEEDED as usize,
+                "{name} binds {count} storage buffers, above the requested limit {}",
+                MAX_STORAGE_BUFFERS_NEEDED
+            );
+        }
+    }
+
+    #[test]
+    fn required_limits_raise_storage_buffers_and_clamp_to_adapter() {
+        let mut adapter = wgpu::Limits::default();
+        adapter.max_storage_buffers_per_shader_stage = 16;
+        let required = required_device_limits(&adapter);
+        assert_eq!(
+            required.max_storage_buffers_per_shader_stage,
+            MAX_STORAGE_BUFFERS_NEEDED
+        );
+        assert!(
+            required.max_storage_buffer_binding_size
+                >= MAX_STORAGE_BUFFER_BINDING_SIZE_NEEDED
+        );
+        assert!(required.max_buffer_size >= MAX_BUFFER_SIZE_NEEDED);
+        assert!(
+            required.max_compute_workgroup_storage_size
+                >= MAX_COMPUTE_WORKGROUP_STORAGE_SIZE_NEEDED
+        );
+        assert!(
+            required.max_compute_invocations_per_workgroup
+                >= MAX_COMPUTE_INVOCATIONS_PER_WORKGROUP_NEEDED
+        );
+
+        // A genuinely limited adapter must still be able to create
+        // a device; only the modules needing more fall back to CPU.
+        adapter.max_storage_buffers_per_shader_stage = 4;
+        adapter.max_storage_buffer_binding_size = 32 * 1024 * 1024;
+        adapter.max_buffer_size = 32 * 1024 * 1024;
+        let required = required_device_limits(&adapter);
+        assert_eq!(required.max_storage_buffers_per_shader_stage, 4);
+        assert_eq!(
+            required.max_storage_buffer_binding_size,
+            adapter.max_storage_buffer_binding_size
+        );
+        assert_eq!(required.max_buffer_size, adapter.max_buffer_size);
+    }
 }
