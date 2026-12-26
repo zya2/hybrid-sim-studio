@@ -10,7 +10,9 @@ struct SliceParams {
     n: u32,
     slice_plane: u32,
     slice_index: u32,
-    _pad: u32,
+    // 0 = opaque (slice display), 1 = alpha follows |p| so quiet
+    // areas of the 3D-view pressure planes stay translucent (v0.8).
+    alpha_mode: u32,
 };
 
 @group(0) @binding(0) var<storage, read> curr: array<f32>;
@@ -42,6 +44,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wall = ((voxels[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu) > 0u;
     let p = curr[i];
     var col = vec3<f32>(p * 1.6, abs(p) * 0.35, -p * 1.6);
-    if (wall) { col = vec3<f32>(0.35, 0.35, 0.38); }
-    textureStore(display, vec2<i32>(i32(u), i32(v)), vec4<f32>(col, 1.0));
+    var alpha = 1.0;
+    if (params.alpha_mode == 1u) {
+        alpha = clamp(0.15 + abs(p) * 1.2, 0.0, 1.0);
+    }
+    if (wall) {
+        col = vec3<f32>(0.35, 0.35, 0.38);
+        if (params.alpha_mode == 1u) { alpha = 0.63; }
+    }
+    textureStore(display, vec2<i32>(i32(u), i32(v)), vec4<f32>(col, alpha));
 }
